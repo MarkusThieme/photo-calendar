@@ -844,7 +844,7 @@ def query_printer_dpi_and_settings(
     return dpi, settings
 
 
-def configure_printer_interactive(
+def printer_settings_interactive(
     parent_hwnd: int | None,
     printer_name: str,
     saved_devmode_bytes: bytes | None = None,
@@ -2636,6 +2636,73 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     return resolved_tiff_path, resolved_log_path
 
 
+def format_batch_completion_summary(
+    *,
+    results: list[GeneratedSheetResult],
+    calendar_year: int,
+    output_profile_desc: str,
+    printer_dpi: PrinterDpi,
+) -> str:
+    """Format the end-of-batch PDF/X-4 & Ghostscript rasterization summary block."""
+    lines = [
+        f"Generated, verified, and rasterized {len(results)} sheet(s) for {calendar_year} ({printer_dpi.display_label}):",
+        f"OutputIntent: {output_profile_desc}",
+        "",
+    ]
+    for res in results:
+        tiff_part = f", {res.output_tiff_path.name}" if res.output_tiff_path is not None else ""
+        lines.append(
+            f"• {res.slot_label} ({res.source_format} {res.bits_per_component}-bit, "
+            f"{res.source_icc_description}) → {res.output_pdf_path.name}{tiff_part}"
+        )
+    out_dirs = sorted({str(r.output_pdf_path.parent) for r in results})
+    lines.append("")
+    lines.append(f"Output folder(s) (includes {GHOSTSCRIPT_LOG_FILENAME}):")
+    for d in out_dirs:
+        lines.append(f"  {d}")
+    return "\n".join(lines)
+
+
+def append_batch_completion_summary_to_logs(
+    *,
+    results: list[GeneratedSheetResult],
+    calendar_year: int,
+    output_profile_desc: str,
+    printer_dpi: PrinterDpi,
+) -> None:
+    """Append the batch completion summary to ghostscript.log in each output directory."""
+    if not results:
+        return
+
+    summary_body = format_batch_completion_summary(
+        results=results,
+        calendar_year=calendar_year,
+        output_profile_desc=output_profile_desc,
+        printer_dpi=printer_dpi,
+    )
+    timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    entry = (
+        f"{'=' * 80}\n"
+        f"[{timestamp}] PDF/X-4 & Rasterization Complete\n"
+        f"{'-' * 80}\n"
+        f"{summary_body}\n\n"
+    )
+
+    log_paths = sorted(
+        {
+            res.ghostscript_log_path
+            if res.ghostscript_log_path is not None
+            else (res.output_pdf_path.parent / GHOSTSCRIPT_LOG_FILENAME)
+            for res in results
+        },
+        key=str,
+    )
+    for log_path in log_paths:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fp:
+            fp.write(entry)
+
+
 # ==============================================================================
 # UI Preview Thumbnail Helper (UI Preview Only — NEVER Used for PDF Embedding)
 # ==============================================================================
@@ -3208,17 +3275,17 @@ class PhotoCalendarApp:
         self.printer_combo.grid(row=2, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
         self.printer_combo.bind("<<ComboboxSelected>>", self._on_printer_selected, add="+")
 
-        # Row 3: Configure Printer button (directly below Printer selector) & read-only summary
+        # Row 3: Printer Settings button (directly below Printer selector) & read-only summary
         printer_cfg_row = ttk.Frame(cfg_frame)
         printer_cfg_row.grid(row=3, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
 
-        self.configure_printer_btn = ttk.Button(
+        self.printer_settings_btn = ttk.Button(
             printer_cfg_row,
-            text="Configure Printer",
+            text="Printer Settings",
             style="Toolbar.TButton",
-            command=self.on_configure_printer,
+            command=self.pn_printer_settings,
         )
-        self.configure_printer_btn.pack(side=tk.LEFT)
+        self.printer_settings_btn.pack(side=tk.LEFT)
 
         self.printer_summary_label = ttk.Label(
             printer_cfg_row,
@@ -3396,7 +3463,7 @@ class PhotoCalendarApp:
         except Exception:
             return None
 
-    def on_configure_printer(self) -> None:
+    def pn_printer_settings(self) -> None:
         if self._is_generating or self._is_loading_thumbnails:
             return
 
@@ -3421,7 +3488,7 @@ class PhotoCalendarApp:
         self.root.update_idletasks()
 
         try:
-            configured = configure_printer_interactive(
+            configured = printer_settings_interactive(
                 parent_hwnd=self._get_toplevel_hwnd(),
                 printer_name=printer_name,
                 saved_devmode_bytes=saved_bytes,
@@ -3840,10 +3907,10 @@ class PhotoCalendarApp:
         self.rendering_intent_combo.configure(state=combo_state)
         if self._has_printers:
             self.printer_combo.configure(state=combo_state)
-            self.configure_printer_btn.configure(state=btn_state)
+            self.printer_settings_btn.configure(state=btn_state)
         else:
             self.printer_combo.configure(state="disabled")
-            self.configure_printer_btn.configure(state="disabled")
+            self.printer_settings_btn.configure(state="disabled")
 
     def on_create_pdfs(self) -> None:
         if self._is_generating or self._is_loading_thumbnails:
@@ -4054,6 +4121,12 @@ class PhotoCalendarApp:
                     f"Completed {slot_en} {calendar_year} ({idx}/{total}).",
                 ))
 
+            append_batch_completion_summary_to_logs(
+                results=completed,
+                calendar_year=calendar_year,
+                output_profile_desc=output_icc.description,
+                printer_dpi=printer_dpi,
+            )
             self._worker_queue.put(("done", completed, output_icc.description, printer_dpi))
         except GhostscriptCancelledError:
             self._worker_queue.put(("cancelled", completed))
@@ -4084,15 +4157,13 @@ class PhotoCalendarApp:
 
             elif kind == "done":
                 results: list[GeneratedSheetResult] = msg[1]  # type: ignore[assignment]
-                output_desc = str(msg[2])
                 printer_dpi: PrinterDpi = msg[3]  # type: ignore[assignment]
                 self._finish_generation_state()
                 self.progressbar.configure(value=float(len(results)))
                 self.status_var.set(
                     f"Completed {len(results)} PDF/X-4 & TIFF ({printer_dpi.display_label}) sheet(s) — "
-                    f"logged to {GHOSTSCRIPT_LOG_FILENAME}."
+                    f"summary written to {GHOSTSCRIPT_LOG_FILENAME}."
                 )
-                self._show_completion_dialog(results, output_desc, printer_dpi)
                 finished = True
 
             elif kind == "cancelled":
@@ -4124,35 +4195,6 @@ class PhotoCalendarApp:
     def _finish_generation_state(self) -> None:
         self._is_generating = False
         self._set_controls_enabled(True)
-
-    def _show_completion_dialog(
-        self,
-        results: list[GeneratedSheetResult],
-        output_profile_desc: str,
-        printer_dpi: PrinterDpi,
-    ) -> None:
-        lines = [
-            f"Generated, verified, and rasterized {len(results)} sheet(s) for {self.calendar_year} ({printer_dpi.display_label}):",
-            f"OutputIntent: {output_profile_desc}",
-            "",
-        ]
-        for res in results:
-            tiff_part = f", {res.output_tiff_path.name}" if res.output_tiff_path is not None else ""
-            lines.append(
-                f"• {res.slot_label} ({res.source_format} {res.bits_per_component}-bit, "
-                f"{res.source_icc_description}) → {res.output_pdf_path.name}{tiff_part}"
-            )
-        out_dirs = sorted({str(r.output_pdf_path.parent) for r in results})
-        lines.append("")
-        lines.append(f"Output folder(s) (includes {GHOSTSCRIPT_LOG_FILENAME}):")
-        for d in out_dirs:
-            lines.append(f"  {d}")
-
-        messagebox.showinfo(
-            "PDF/X-4 & Rasterization Complete",
-            "\n".join(lines),
-            parent=self.root,
-        )
 
     def _on_close_requested(self) -> None:
         self._thumb_generation_id += 1
