@@ -14,6 +14,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Temporary or local test outputs
+# Local machine GUI configuration & temporary test outputs
+config.json
 *.tmp
 *.tmp.pdf

@@ -34,6 +34,7 @@ import datetime
 from decimal import Decimal
 import hashlib
 import io
+import json
 import logging
 from pathlib import Path
 import queue
@@ -68,12 +69,18 @@ except ImportError:  # pragma: no cover - defensive fallback if pywin32 unavaila
 
 APP_TITLE = "Photo Calendar"
 APP_USER_MODEL_ID = "PhotoCalendar.DesktopApp.Phase2"
+CONFIG_FILE_PATH = Path(__file__).resolve().parent / "config.json"
+
+# Placeholder texts shown when no value has been chosen yet
+PLACEHOLDER_PRINTER = "Please select printer"
+PLACEHOLDER_PROFILE = "Please select printer colour profile"
+PLACEHOLDER_GHOSTSCRIPT = "Please select path name for ghostscript"
 
 # Phase 2 / Phase 3 reserved constants (not invoked during PDF generation)
 PRINTER_RESOLUTION_DPI = 720
 PRINTER_RESOLUTION_OPTIONS: tuple[str, ...] = ("300 dpi", "360 dpi", "600 dpi", "720 dpi")
 IMAGE_RENDERING_INTENT_OPTIONS: tuple[str, ...] = ("Relative", "Perceptual")
-DEFAULT_IMAGE_RENDERING_INTENT = "Perceptual"
+DEFAULT_IMAGE_RENDERING_INTENT = "Relative"
 DEFAULT_BLACK_POINT_COMPENSATION = True
 GHOSTSCRIPT_PATH = Path(r"C:\Program Files\gs\gs10.08.1\bin\gswin64c.exe")
 
@@ -275,6 +282,99 @@ class GeneratedSheetResult:
     source_icc_description: str
     row_width_mm: float
     side_margin_mm: float
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Persisted user GUI configuration stored in config.json next to calendar_page.py."""
+
+    country_region: str = DEFAULT_CALENDAR_LOCATION
+    layout: str = DEFAULT_LAYOUT_NAME
+    printer_resolution: str = f"{PRINTER_RESOLUTION_DPI} dpi"
+    printer: str = PLACEHOLDER_PRINTER
+    printer_colour_profile: str = PLACEHOLDER_PROFILE
+    rendering_intent_images: str = DEFAULT_IMAGE_RENDERING_INTENT
+    black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION
+    ghostscript_path: str = PLACEHOLDER_GHOSTSCRIPT
+
+
+def _is_placeholder_or_empty(value: str, placeholder: str) -> bool:
+    normalized_val = " ".join(value.strip().split()).lower()
+    normalized_ph = " ".join(placeholder.strip().split()).lower()
+    return not normalized_val or normalized_val == normalized_ph
+
+
+def load_app_config(config_path: Path = CONFIG_FILE_PATH) -> AppConfig:
+    """Load GUI settings from config.json if it exists; otherwise return first-run defaults."""
+    defaults = AppConfig()
+    if not config_path.is_file():
+        return defaults
+
+    try:
+        raw_data = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_data, dict):
+            raise ValueError("Root JSON value must be an object.")
+    except Exception as exc:
+        LOGGER.warning("Could not read '%s' (%s); falling back to defaults.", config_path, exc)
+        return defaults
+
+    def _read_choice(key: str, allowed: tuple[str, ...], fallback: str) -> str:
+        val = raw_data.get(key)
+        if isinstance(val, str) and val in allowed:
+            return val
+        return fallback
+
+    def _read_text_or_placeholder(key: str, placeholder: str) -> str:
+        val = raw_data.get(key)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if not _is_placeholder_or_empty(stripped, placeholder):
+                return stripped
+        return placeholder
+
+    raw_bpc = raw_data.get("black_point_compensation")
+    bpc = raw_bpc if isinstance(raw_bpc, bool) else defaults.black_point_compensation
+
+    return AppConfig(
+        country_region=_read_choice("country_region", COUNTRY_OPTIONS, defaults.country_region),
+        layout=_read_choice("layout", LAYOUT_OPTIONS, defaults.layout),
+        printer_resolution=_read_choice(
+            "printer_resolution", PRINTER_RESOLUTION_OPTIONS, defaults.printer_resolution
+        ),
+        printer=_read_text_or_placeholder("printer", PLACEHOLDER_PRINTER),
+        printer_colour_profile=_read_text_or_placeholder(
+            "printer_colour_profile", PLACEHOLDER_PROFILE
+        ),
+        rendering_intent_images=_read_choice(
+            "rendering_intent_images",
+            IMAGE_RENDERING_INTENT_OPTIONS,
+            defaults.rendering_intent_images,
+        ),
+        black_point_compensation=bpc,
+        ghostscript_path=_read_text_or_placeholder("ghostscript_path", PLACEHOLDER_GHOSTSCRIPT),
+    )
+
+
+def save_app_config(config: AppConfig, config_path: Path = CONFIG_FILE_PATH) -> None:
+    """Persist current GUI settings to config.json in the application directory."""
+    payload = {
+        "country_region": config.country_region,
+        "layout": config.layout,
+        "printer_resolution": config.printer_resolution,
+        "printer": config.printer,
+        "printer_colour_profile": config.printer_colour_profile,
+        "rendering_intent_images": config.rendering_intent_images,
+        "black_point_compensation": config.black_point_compensation,
+        "ghostscript_path": config.ghostscript_path,
+    }
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        LOGGER.warning("Could not save configuration to '%s': %s", config_path, exc)
 
 
 # ==============================================================================
@@ -1984,9 +2084,17 @@ class SlotThumbnailCard(ttk.Frame):
 class PhotoCalendarApp:
     """Single-window Windows 11 High-DPI Photo Calendar PDF/X-4 generator GUI."""
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        config_path: Path = CONFIG_FILE_PATH,
+        persist_config_on_close: bool = True,
+    ) -> None:
         self.root = root
         self.root.title(APP_TITLE)
+        self._config_path = config_path
+        self._persist_config_on_close = persist_config_on_close
 
         # Resolve High-DPI scaling
         self.root.update_idletasks()
@@ -2023,23 +2131,26 @@ class PhotoCalendarApp:
         self._thumb_queue: queue.Queue[tuple[object, ...]] = queue.Queue()
         self._thumb_thread: threading.Thread | None = None
 
+        # Load persisted GUI configuration (or first-run defaults if config.json does not exist)
+        loaded_cfg = load_app_config(self._config_path)
+
         # Tk Variables
-        self.country_var = tk.StringVar(master=self.root, value=DEFAULT_CALENDAR_LOCATION)
-        self.layout_var = tk.StringVar(master=self.root, value=DEFAULT_LAYOUT_NAME)
-        self.resolution_var = tk.StringVar(
-            master=self.root, value=f"{PRINTER_RESOLUTION_DPI} dpi"
+        self.country_var = tk.StringVar(master=self.root, value=loaded_cfg.country_region)
+        self.layout_var = tk.StringVar(master=self.root, value=loaded_cfg.layout)
+        self.resolution_var = tk.StringVar(master=self.root, value=loaded_cfg.printer_resolution)
+        self.profile_path_var = tk.StringVar(
+            master=self.root, value=loaded_cfg.printer_colour_profile
         )
-        initial_profile = str(OUTPUT_PROFILE_PATH) if OUTPUT_PROFILE_PATH.is_file() else ""
-        self.profile_path_var = tk.StringVar(master=self.root, value=initial_profile)
         self.image_rendering_intent_var = tk.StringVar(
-            master=self.root, value=DEFAULT_IMAGE_RENDERING_INTENT
+            master=self.root, value=loaded_cfg.rendering_intent_images
         )
         self.black_point_compensation_var = tk.BooleanVar(
-            master=self.root, value=DEFAULT_BLACK_POINT_COMPENSATION
+            master=self.root, value=loaded_cfg.black_point_compensation
         )
-        initial_gs_path = str(GHOSTSCRIPT_PATH) if GHOSTSCRIPT_PATH.is_file() else ""
-        self.ghostscript_path_var = tk.StringVar(master=self.root, value=initial_gs_path)
-        self.printer_var = tk.StringVar(master=self.root, value="")
+        self.ghostscript_path_var = tk.StringVar(
+            master=self.root, value=loaded_cfg.ghostscript_path
+        )
+        self.printer_var = tk.StringVar(master=self.root, value=loaded_cfg.printer)
         self.year_display_var = tk.StringVar(
             master=self.root,
             value=f"{self.calendar_year}",
@@ -2052,7 +2163,7 @@ class PhotoCalendarApp:
 
         self._configure_styles()
         self._build_ui()
-        self._populate_printers()
+        self._populate_printers(loaded_cfg.printer)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
 
@@ -2366,18 +2477,65 @@ class PhotoCalendarApp:
         req_h = self.root.winfo_reqheight()
         self.root.minsize(req_w, req_h)
 
-    def _populate_printers(self) -> None:
-        printers, default_printer = enumerate_windows_printers()
-        self._has_printers = bool(printers)
-        if printers:
-            self.printer_combo.configure(values=printers, state="readonly")
-            if default_printer and default_printer in printers:
-                self.printer_var.set(default_printer)
-            else:
-                self.printer_var.set(printers[0])
+    def _populate_printers(self, initial_printer: str = PLACEHOLDER_PRINTER) -> None:
+        printers, _default_printer = enumerate_windows_printers()
+        has_saved_printer = not _is_placeholder_or_empty(initial_printer, PLACEHOLDER_PRINTER)
+
+        values = list(printers)
+        if has_saved_printer and initial_printer not in values:
+            values.append(initial_printer)
+
+        self._has_printers = bool(values)
+        if values:
+            self.printer_combo.configure(values=values, state="readonly")
+            self.printer_var.set(initial_printer if has_saved_printer else PLACEHOLDER_PRINTER)
         else:
-            self.printer_combo.configure(values=["No printers found"], state="disabled")
-            self.printer_var.set("No printers found")
+            self.printer_combo.configure(values=[PLACEHOLDER_PRINTER], state="disabled")
+            self.printer_var.set(PLACEHOLDER_PRINTER)
+
+    def _get_selected_profile_path(self) -> Path | None:
+        raw = self.profile_path_var.get().strip()
+        if _is_placeholder_or_empty(raw, PLACEHOLDER_PROFILE):
+            return None
+        return Path(raw)
+
+    def _get_selected_ghostscript_path(self) -> Path | None:
+        raw = self.ghostscript_path_var.get().strip()
+        if _is_placeholder_or_empty(raw, PLACEHOLDER_GHOSTSCRIPT):
+            return None
+        return Path(raw)
+
+    def get_current_config(self) -> AppConfig:
+        """Snapshot the current GUI configuration state for config.json persistence."""
+        printer_val = self.printer_var.get().strip()
+        profile_val = self.profile_path_var.get().strip()
+        gs_val = self.ghostscript_path_var.get().strip()
+        return AppConfig(
+            country_region=self.country_var.get(),
+            layout=self.layout_var.get(),
+            printer_resolution=self.resolution_var.get(),
+            printer=(
+                PLACEHOLDER_PRINTER
+                if _is_placeholder_or_empty(printer_val, PLACEHOLDER_PRINTER)
+                else printer_val
+            ),
+            printer_colour_profile=(
+                PLACEHOLDER_PROFILE
+                if _is_placeholder_or_empty(profile_val, PLACEHOLDER_PROFILE)
+                else profile_val
+            ),
+            rendering_intent_images=self.image_rendering_intent_var.get(),
+            black_point_compensation=bool(self.black_point_compensation_var.get()),
+            ghostscript_path=(
+                PLACEHOLDER_GHOSTSCRIPT
+                if _is_placeholder_or_empty(gs_val, PLACEHOLDER_GHOSTSCRIPT)
+                else gs_val
+            ),
+        )
+
+    def save_current_config(self) -> None:
+        """Save current GUI choices to config.json."""
+        save_app_config(self.get_current_config(), self._config_path)
 
     def _update_slot_summary(self) -> None:
         count = len(self.slot_paths)
@@ -2637,9 +2795,9 @@ class PhotoCalendarApp:
         if self._is_generating:
             return
 
-        current_val = self.profile_path_var.get().strip()
-        if current_val and Path(current_val).parent.is_dir():
-            init_dir = str(Path(current_val).parent)
+        current_profile = self._get_selected_profile_path()
+        if current_profile is not None and current_profile.parent.is_dir():
+            init_dir = str(current_profile.parent)
         elif WINDOWS_COLOR_DIR.is_dir():
             init_dir = str(WINDOWS_COLOR_DIR)
         else:
@@ -2676,11 +2834,11 @@ class PhotoCalendarApp:
         if self._is_generating:
             return
 
-        current_val = self.ghostscript_path_var.get().strip()
+        current_gs = self._get_selected_ghostscript_path()
         gs_root = Path(r"C:\Program Files\gs")
         prog_files = Path(r"C:\Program Files")
-        if current_val and Path(current_val).parent.is_dir():
-            init_dir = str(Path(current_val).parent)
+        if current_gs is not None and current_gs.parent.is_dir():
+            init_dir = str(current_gs.parent)
         elif GHOSTSCRIPT_PATH.parent.is_dir():
             init_dir = str(GHOSTSCRIPT_PATH.parent)
         elif gs_root.is_dir():
@@ -2752,16 +2910,14 @@ class PhotoCalendarApp:
             )
             return
 
-        raw_profile = self.profile_path_var.get().strip()
-        if not raw_profile:
+        profile_path = self._get_selected_profile_path()
+        if profile_path is None:
             messagebox.showwarning(
                 "Printer Colour Profile Required",
                 "Please select a Printer Colour Profile (.icc / .icm) before creating PDFs.",
                 parent=self.root,
             )
             return
-
-        profile_path = Path(raw_profile)
         location = self.country_var.get()
         self.calendar_year = determine_target_calendar_year()
         self.year_display_var.set(str(self.calendar_year))
@@ -2938,6 +3094,8 @@ class PhotoCalendarApp:
             if not confirm:
                 return
             self._cancel_event.set()
+        if self._persist_config_on_close:
+            self.save_current_config()
         self.root.destroy()
 
 
@@ -2954,7 +3112,7 @@ def main() -> int:
     root = tk.Tk()
     if "--smoke-test" in sys.argv[1:]:
         root.withdraw()
-        PhotoCalendarApp(root)
+        PhotoCalendarApp(root, persist_config_on_close=False)
         root.update()
         root.after(60, root.destroy)
     else:
