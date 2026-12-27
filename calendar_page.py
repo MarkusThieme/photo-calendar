@@ -28,8 +28,9 @@ RGB JPEG and 8/16-bit TIFF photographs:
 from __future__ import annotations
 
 import calendar
+from collections.abc import Callable
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 from decimal import Decimal
 import hashlib
@@ -40,6 +41,7 @@ from pathlib import Path
 import queue
 import re
 import struct
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -76,13 +78,14 @@ PLACEHOLDER_PRINTER = "Please select printer"
 PLACEHOLDER_PROFILE = "Please select printer colour profile"
 PLACEHOLDER_GHOSTSCRIPT = "Please select path name for ghostscript"
 
-# Phase 2 / Phase 3 reserved constants (not invoked during PDF generation)
+# Rasterization & printing configuration constants
 PRINTER_RESOLUTION_DPI = 720
 PRINTER_RESOLUTION_OPTIONS: tuple[str, ...] = ("300 dpi", "360 dpi", "600 dpi", "720 dpi")
 IMAGE_RENDERING_INTENT_OPTIONS: tuple[str, ...] = ("Relative", "Perceptual")
 DEFAULT_IMAGE_RENDERING_INTENT = "Relative"
 DEFAULT_BLACK_POINT_COMPENSATION = True
 GHOSTSCRIPT_PATH = Path(r"C:\Program Files\gs\gs10.08.1\bin\gswin64c.exe")
+GHOSTSCRIPT_LOG_FILENAME = "ghostscript.log"
 
 # Country / Region & Layout options exposed in the GUI
 DEFAULT_CALENDAR_LOCATION = "Bavaria, Germany"
@@ -137,12 +140,12 @@ MEDIABOX_HEIGHT_MM = 281.0
 TRIM_INSET_MM = 0.0  # [ADJUST IF NEEDED] 0.0 copies MediaBox to TrimBox; set 0.5 for 420x280 mm TrimBox
 
 # Bottom Overlay Bar & Exact-Millimeter Typography (in mm — NO space characters, NO auto-shrinking)
-RECTANGLE_HEIGHT_MM = 20.0
+RECTANGLE_HEIGHT_MM = 19.0
 HORIZONTAL_MARGIN_MM = 10.0     # Minimum left and right safe margin inside the 421.0 mm bar (401.0 mm usable width)
-TEXT_TARGET_HEIGHT_MM = 6.0     # [ADJUST IF NEEDED] Visible uppercase/digit height in mm (or nominal em size if "em_size")
+TEXT_TARGET_HEIGHT_MM = 4.0     # [ADJUST IF NEEDED] Visible uppercase/digit height in mm (or nominal em size if "em_size")
 TEXT_HEIGHT_MODE = "cap_height" # "cap_height" (physical capital/digit height) or "em_size" (nominal font size)
-MONTH_TO_DAYS_GAP_MM = 10.0     # Exact horizontal gap in mm between month name and day "1"
-INTER_DAY_GAP_MM = 2.8          # Exact horizontal gap in mm between consecutive day numbers
+MONTH_TO_DAYS_GAP_MM = 12.0     # Exact horizontal gap in mm between month name and day "1"
+INTER_DAY_GAP_MM = 5          # Exact horizontal gap in mm between consecutive day numbers
 
 # Colors defined as 8-bit sRGB tuples (0..255) -> divide by 255.0 for /ICCBased sRGB floats (do NOT gamma-linearize)
 RECTANGLE_SRGB = (220, 220, 220)  # [ADJUST IF NEEDED] Light grey
@@ -269,7 +272,7 @@ class SheetLayout:
 
 @dataclass(frozen=True)
 class GeneratedSheetResult:
-    """Summary of one generated and self-audited PDF/X-4 calendar sheet."""
+    """Summary of one generated and self-audited PDF/X-4 calendar sheet (and optional raster TIFF)."""
 
     slot: int
     slot_label: str
@@ -282,6 +285,8 @@ class GeneratedSheetResult:
     source_icc_description: str
     row_width_mm: float
     side_margin_mm: float
+    output_tiff_path: Path | None = None
+    ghostscript_log_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1699,11 +1704,26 @@ def self_audit_pdfx4(
 # Single-Sheet End-to-End Generation Pipeline
 # ==============================================================================
 
+def create_unique_temp_output_dir(source_parent_dir: Path, base_name: str = "temp") -> Path:
+    """Create and return a unique 'temp', 'temp (1)', 'temp (2)', ... folder in source_parent_dir."""
+    source_parent_dir.mkdir(parents=True, exist_ok=True)
+    idx = 0
+    while True:
+        folder_name = base_name if idx == 0 else f"{base_name} ({idx})"
+        candidate = source_parent_dir / folder_name
+        try:
+            candidate.mkdir(parents=False, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            idx += 1
+
+
 def generate_calendar_sheet_pdf(
     *,
     slot: int,
     source_image_path: Path,
     output_pdf_path: Path | None = None,
+    output_dir_resolver: Callable[[Path], Path] | None = None,
     calendar_year: int,
     location: str,
     srgb_icc: ICCProfileInfo,
@@ -1711,11 +1731,6 @@ def generate_calendar_sheet_pdf(
     font_sizing: FontSizing | None = None,
 ) -> GeneratedSheetResult:
     """Generate and self-audit a single PDF/X-4 calendar sheet (slot 1..12 or cover 13)."""
-    target_pdf_path = (
-        source_image_path.with_suffix(".pdf") if output_pdf_path is None else output_pdf_path
-    )
-    target_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-
     resolved_sizing = register_font_and_compute_sizing() if font_sizing is None else font_sizing
 
     page_w_pt = MEDIABOX_WIDTH_MM * PT_PER_MM
@@ -1747,8 +1762,7 @@ def generate_calendar_sheet_pdf(
     else:
         doc_title = f"Photo Calendar - {layout.display_label} {calendar_year} ({location})"
 
-    # Assemble and audit entirely in memory (io.BytesIO) before a single direct write to disk
-    # (avoids randomized .tmp creation + os.replace() renames that trigger AV ransomware heuristics)
+    # Assemble and audit entirely in memory (io.BytesIO) before creating/writing to disk
     pdf_bytes = assemble_pdfx4_document(
         overlay_pdf_bytes=overlay_pdf_bytes,
         input_image=validated_image,
@@ -1761,6 +1775,16 @@ def generate_calendar_sheet_pdf(
         seed_tag=f"{calendar_year}-slot{slot:02d}|{location}",
     )
     self_audit_pdfx4(pdf_bytes, validated_image)
+
+    if output_pdf_path is not None:
+        target_pdf_path = output_pdf_path
+        target_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    elif output_dir_resolver is not None:
+        out_dir = output_dir_resolver(source_image_path.parent)
+        target_pdf_path = out_dir / f"{source_image_path.stem}.pdf"
+    else:
+        out_dir = create_unique_temp_output_dir(source_image_path.parent)
+        target_pdf_path = out_dir / f"{source_image_path.stem}.pdf"
 
     try:
         target_pdf_path.write_bytes(pdf_bytes)
@@ -1786,6 +1810,222 @@ def generate_calendar_sheet_pdf(
         row_width_mm=layout.total_width_mm,
         side_margin_mm=side_margin_mm,
     )
+
+
+# ==============================================================================
+# Ghostscript PDF Diagnosis & 48-Bit LZW TIFF Rasterization
+# ==============================================================================
+
+class GhostscriptCancelledError(Exception):
+    """Raised when an in-flight Ghostscript invocation is cancelled by the user."""
+
+
+def parse_printer_resolution_dpi(resolution_text: str) -> int:
+    """Parse an integer DPI value from a GUI resolution option such as '720 dpi'."""
+    match = re.fullmatch(r"\s*(\d+)\s*(?:dpi)?\s*", resolution_text, flags=re.IGNORECASE)
+    if match is None:
+        raise ValueError(
+            f"Invalid Printer Resolution {resolution_text!r} (expected format like '720 dpi')."
+        )
+    dpi = int(match.group(1))
+    if dpi <= 0:
+        raise ValueError(f"Printer Resolution DPI must be positive; got {dpi}.")
+    return dpi
+
+
+def build_ghostscript_diagnosis_args(ghostscript_path: Path, pdf_path: Path) -> list[str]:
+    """Build Ghostscript command-line arguments for PDF diagnosis (-dPDFINFO)."""
+    return [
+        str(ghostscript_path),
+        "-dBATCH",
+        "-dNOPAUSE",
+        "-sDEVICE=nullpage",
+        "-dPDFINFO",
+        "-f",
+        str(pdf_path),
+    ]
+
+
+def build_ghostscript_rasterize_args(
+    ghostscript_path: Path,
+    pdf_path: Path,
+    output_tiff_path: Path,
+    resolution_dpi: int,
+) -> list[str]:
+    """Build Ghostscript command-line arguments for 48-bit LZW TIFF rasterization."""
+    # Escape literal '%' as '%%' because Ghostscript parses -sOutputFile as a printf format string
+    gs_safe_output_tif = str(output_tiff_path).replace("%", "%%")
+    return [
+        str(ghostscript_path),
+        "-dBATCH",
+        "-dNOPAUSE",
+        "-sDEVICE=tiff48nc",
+        "-sCompression=lzw",
+        f"-r{resolution_dpi}",
+        "-dTextAlphaBits=1",
+        "-dGraphicsAlphaBits=1",
+        "-dUsePDFX3Profile=0",
+        "-dBlackPtComp=1",
+        f"-sOutputFile={gs_safe_output_tif}",
+        "-f",
+        str(pdf_path),
+    ]
+
+
+def _append_ghostscript_log_entry(
+    log_path: Path,
+    *,
+    stage_title: str,
+    command: list[str],
+    returncode: int,
+    console_output: str,
+) -> None:
+    """Append one Ghostscript invocation's command, exit status, and console output to ghostscript.log."""
+    timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    cmd_display = subprocess.list2cmdline(command)
+    normalized_output = console_output.replace("\r\n", "\n")
+    if normalized_output and not normalized_output.endswith("\n"):
+        normalized_output += "\n"
+
+    entry = (
+        f"{'=' * 80}\n"
+        f"[{timestamp}] {stage_title}\n"
+        f"Command: {cmd_display}\n"
+        f"Exit code: {returncode}\n"
+        f"{'-' * 80}\n"
+        f"{normalized_output}"
+        f"\n"
+    )
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fp:
+        fp.write(entry)
+
+
+def _invoke_ghostscript_command(
+    command: list[str],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, str]:
+    """Execute Ghostscript without flashing a console window and capture combined stdout/stderr."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise GhostscriptCancelledError()
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creation_flags,
+    )
+
+    if cancel_event is None:
+        output, _ = proc.communicate()
+        return proc.returncode, output or ""
+
+    while True:
+        try:
+            output, _ = proc.communicate(timeout=0.2)
+            return proc.returncode, output or ""
+        except subprocess.TimeoutExpired:
+            if cancel_event.is_set():
+                proc.kill()
+                proc.communicate()
+                raise GhostscriptCancelledError() from None
+
+
+def diagnose_and_rasterize_pdf_with_ghostscript(
+    *,
+    ghostscript_path: Path,
+    pdf_path: Path,
+    resolution_dpi: int,
+    output_tiff_path: Path | None = None,
+    log_path: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    on_stage: Callable[[str], None] | None = None,
+) -> tuple[Path, Path]:
+    """Run Ghostscript diagnosis (-dPDFINFO) and 48-bit LZW TIFF rasterization, logging both to ghostscript.log."""
+    if not ghostscript_path.is_file():
+        raise FileNotFoundError(
+            f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
+        )
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF file to rasterize does not exist on disk: {pdf_path}")
+    if resolution_dpi <= 0:
+        raise ValueError(f"Printer resolution DPI must be positive; got {resolution_dpi}.")
+
+    resolved_tiff_path = pdf_path.with_suffix(".tiff") if output_tiff_path is None else output_tiff_path
+    resolved_log_path = (
+        pdf_path.parent / GHOSTSCRIPT_LOG_FILENAME if log_path is None else log_path
+    )
+
+    # 1. Diagnostic pass (-sDEVICE=nullpage -dPDFINFO)
+    if on_stage is not None:
+        on_stage("diagnosis")
+    diag_cmd = build_ghostscript_diagnosis_args(ghostscript_path, pdf_path)
+    diag_rc, diag_out = _invoke_ghostscript_command(diag_cmd, cancel_event=cancel_event)
+    _append_ghostscript_log_entry(
+        resolved_log_path,
+        stage_title=f"Diagnosis (-dPDFINFO): {pdf_path.name}",
+        command=diag_cmd,
+        returncode=diag_rc,
+        console_output=diag_out,
+    )
+    if diag_rc != 0:
+        tail = "\n".join(diag_out.strip().splitlines()[-12:])
+        detail = f"\n\n{tail}" if tail else ""
+        raise RuntimeError(
+            f"Ghostscript diagnosis failed for '{pdf_path.name}' (exit code {diag_rc}). "
+            f"See '{resolved_log_path}' for full output.{detail}"
+        )
+
+    # 2. Rasterization pass (-sDEVICE=tiff48nc -sCompression=lzw -r<dpi>)
+    if on_stage is not None:
+        on_stage("rasterize")
+    raster_cmd = build_ghostscript_rasterize_args(
+        ghostscript_path=ghostscript_path,
+        pdf_path=pdf_path,
+        output_tiff_path=resolved_tiff_path,
+        resolution_dpi=resolution_dpi,
+    )
+    try:
+        raster_rc, raster_out = _invoke_ghostscript_command(raster_cmd, cancel_event=cancel_event)
+    except GhostscriptCancelledError:
+        try:
+            if resolved_tiff_path.is_file():
+                resolved_tiff_path.unlink()
+        except OSError:
+            pass
+        raise
+
+    _append_ghostscript_log_entry(
+        resolved_log_path,
+        stage_title=(
+            f"Rasterization (tiff48nc, {resolution_dpi} dpi): "
+            f"{pdf_path.name} -> {resolved_tiff_path.name}"
+        ),
+        command=raster_cmd,
+        returncode=raster_rc,
+        console_output=raster_out,
+    )
+    if raster_rc != 0:
+        tail = "\n".join(raster_out.strip().splitlines()[-12:])
+        detail = f"\n\n{tail}" if tail else ""
+        raise RuntimeError(
+            f"Ghostscript rasterization failed for '{pdf_path.name}' (exit code {raster_rc}). "
+            f"See '{resolved_log_path}' for full output.{detail}"
+        )
+
+    if not resolved_tiff_path.is_file() or resolved_tiff_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"Ghostscript exited with code 0 for '{pdf_path.name}', "
+            f"but expected TIFF output was not created: {resolved_tiff_path}"
+        )
+
+    return resolved_tiff_path, resolved_log_path
 
 
 # ==============================================================================
@@ -2413,7 +2653,7 @@ class PhotoCalendarApp:
         )
         self.bpc_checkbutton.grid(row=4, column=2, columnspan=2, sticky=tk.W, pady=row_pad_y)
 
-        # Row 5: Ghostscript path (Read-only path display + Browse…; GUI state only for now)
+        # Row 5: Ghostscript path (Read-only path display + Browse…)
         ttk.Label(cfg_frame, text="Ghostscript path:").grid(
             row=5, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
@@ -2439,7 +2679,7 @@ class PhotoCalendarApp:
         )
         self.browse_ghostscript_btn.grid(row=0, column=1, sticky=tk.E)
 
-        # 4. Footer: Progress Bar, Status Label, & "Create PDFs" Button
+        # 4. Footer: Progress Bar, Status Label, & "Create PDF Files and Rasterize" Button
         footer = ttk.Frame(main, style="App.TFrame")
         footer.pack(fill=tk.X)
         footer.columnconfigure(0, weight=1)
@@ -2466,7 +2706,7 @@ class PhotoCalendarApp:
 
         self.create_pdfs_btn = ttk.Button(
             footer,
-            text="Create PDFs",
+            text="Create PDF Files and Rasterize",
             style="Primary.TButton",
             command=self.on_create_pdfs,
         )
@@ -2850,7 +3090,7 @@ class PhotoCalendarApp:
 
         chosen = filedialog.askopenfilename(
             parent=self.root,
-            title="Select Ghostscript Executable",
+            title="Select Ghostscript Console Executable (e.g. gswin64c.exe)",
             initialdir=init_dir,
             filetypes=[
                 ("Windows Executable", "*.exe"),
@@ -2896,7 +3136,7 @@ class PhotoCalendarApp:
         if not self.slot_paths:
             messagebox.showwarning(
                 "No Images Loaded",
-                "Please load at least one calendar image (month01..month13) before creating PDFs.",
+                "Please load at least one calendar image (month01..month13) before creating PDF files and rasterizing.",
                 parent=self.root,
             )
             return
@@ -2905,7 +3145,8 @@ class PhotoCalendarApp:
             missing = [f"{s:02d} ({SLOT_ENGLISH_LABELS[s]})" for s in range(1, 14) if s not in self.slot_paths]
             messagebox.showwarning(
                 "Missing Calendar Slots",
-                "All 13 slots are required before creating PDFs.\n\nMissing:\n  • " + "\n  • ".join(missing),
+                "All 13 slots are required before creating PDF files and rasterizing.\n\nMissing:\n  • "
+                + "\n  • ".join(missing),
                 parent=self.root,
             )
             return
@@ -2914,15 +3155,30 @@ class PhotoCalendarApp:
         if profile_path is None:
             messagebox.showwarning(
                 "Printer Colour Profile Required",
-                "Please select a Printer Colour Profile (.icc / .icm) before creating PDFs.",
+                "Please select a Printer Colour Profile (.icc / .icm) before creating PDF files and rasterizing.",
                 parent=self.root,
             )
             return
+
+        ghostscript_path = self._get_selected_ghostscript_path()
+        if ghostscript_path is None:
+            messagebox.showwarning(
+                "Ghostscript Path Required",
+                "Please select a Ghostscript executable (e.g. gswin64c.exe) before creating PDF files and rasterizing.",
+                parent=self.root,
+            )
+            return
+
         location = self.country_var.get()
         self.calendar_year = determine_target_calendar_year()
         self.year_display_var.set(str(self.calendar_year))
 
         try:
+            if not ghostscript_path.is_file():
+                raise FileNotFoundError(
+                    f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
+                )
+            resolution_dpi = parse_printer_resolution_dpi(self.resolution_var.get())
             srgb_icc, output_icc = validate_environment_and_profiles(
                 output_profile_path=profile_path,
                 location=location,
@@ -2943,7 +3199,9 @@ class PhotoCalendarApp:
         self._cancel_event.clear()
         self._set_controls_enabled(False)
         self.progressbar.configure(maximum=float(len(ordered_jobs)), value=0.0)
-        self.status_var.set(f"Starting PDF/X-4 generation for {len(ordered_jobs)} sheet(s)…")
+        self.status_var.set(
+            f"Starting PDF/X-4 generation and {resolution_dpi} dpi rasterization for {len(ordered_jobs)} sheet(s)…"
+        )
 
         self._worker_thread = threading.Thread(
             target=self._run_batch_worker,
@@ -2954,6 +3212,8 @@ class PhotoCalendarApp:
                 "srgb_icc": srgb_icc,
                 "output_icc": output_icc,
                 "font_sizing": font_sizing,
+                "ghostscript_path": ghostscript_path,
+                "resolution_dpi": resolution_dpi,
             },
             daemon=True,
         )
@@ -2969,9 +3229,18 @@ class PhotoCalendarApp:
         srgb_icc: ICCProfileInfo,
         output_icc: ICCProfileInfo,
         font_sizing: FontSizing,
+        ghostscript_path: Path,
+        resolution_dpi: int,
     ) -> None:
         total = len(jobs)
         completed: list[GeneratedSheetResult] = []
+        batch_output_dirs: dict[Path, Path] = {}
+
+        def _resolve_batch_output_dir(source_parent: Path) -> Path:
+            key = source_parent.resolve()
+            if key not in batch_output_dirs:
+                batch_output_dirs[key] = create_unique_temp_output_dir(source_parent)
+            return batch_output_dirs[key]
 
         try:
             for idx, (slot, image_path) in enumerate(jobs, start=1):
@@ -2980,24 +3249,64 @@ class PhotoCalendarApp:
                     return
 
                 slot_en = SLOT_ENGLISH_LABELS[slot]
-                status_msg = f"Generating {slot_en} {calendar_year} ({idx}/{total})…"
-                self._worker_queue.put(("progress", float(idx - 1), status_msg))
+                pdf_status = f"Creating PDF for {slot_en} {calendar_year} ({idx}/{total})…"
+                self._worker_queue.put(("progress", float(idx - 1), pdf_status))
 
-                result = generate_calendar_sheet_pdf(
+                pdf_result = generate_calendar_sheet_pdf(
                     slot=slot,
                     source_image_path=image_path,
+                    output_dir_resolver=_resolve_batch_output_dir,
                     calendar_year=calendar_year,
                     location=location,
                     srgb_icc=srgb_icc,
                     output_icc=output_icc,
                     font_sizing=font_sizing,
                 )
-                completed.append(result)
-                self._worker_queue.put(("progress", float(idx), status_msg))
 
-            self._worker_queue.put(("done", completed, output_icc.description))
+                def _report_gs_stage(
+                    stage: str,
+                    *,
+                    _idx: int = idx,
+                    _slot_en: str = slot_en,
+                ) -> None:
+                    if stage == "diagnosis":
+                        self._worker_queue.put((
+                            "progress",
+                            float(_idx - 1) + 0.20,
+                            f"Diagnosing PDF for {_slot_en} {calendar_year} ({_idx}/{total})…",
+                        ))
+                    elif stage == "rasterize":
+                        self._worker_queue.put((
+                            "progress",
+                            float(_idx - 1) + 0.35,
+                            f"Rasterizing {_slot_en} {calendar_year} at {resolution_dpi} dpi ({_idx}/{total})…",
+                        ))
+
+                tiff_path, log_path = diagnose_and_rasterize_pdf_with_ghostscript(
+                    ghostscript_path=ghostscript_path,
+                    pdf_path=pdf_result.output_pdf_path,
+                    resolution_dpi=resolution_dpi,
+                    cancel_event=self._cancel_event,
+                    on_stage=_report_gs_stage,
+                )
+
+                completed_result = replace(
+                    pdf_result,
+                    output_tiff_path=tiff_path,
+                    ghostscript_log_path=log_path,
+                )
+                completed.append(completed_result)
+                self._worker_queue.put((
+                    "progress",
+                    float(idx),
+                    f"Completed {slot_en} {calendar_year} ({idx}/{total}).",
+                ))
+
+            self._worker_queue.put(("done", completed, output_icc.description, resolution_dpi))
+        except GhostscriptCancelledError:
+            self._worker_queue.put(("cancelled", completed))
         except Exception as exc:
-            LOGGER.error("Batch PDF/X-4 generation failed: %s", exc)
+            LOGGER.error("Batch PDF/X-4 generation and rasterization failed: %s", exc)
             self._worker_queue.put(("error", str(exc), completed))
 
     def _poll_worker_queue(self) -> None:
@@ -3017,12 +3326,14 @@ class PhotoCalendarApp:
             elif kind == "done":
                 results: list[GeneratedSheetResult] = msg[1]  # type: ignore[assignment]
                 output_desc = str(msg[2])
+                resolution_dpi = int(msg[3])  # type: ignore[arg-type]
                 self._finish_generation_state()
                 self.progressbar.configure(value=float(len(results)))
                 self.status_var.set(
-                    f"Completed {len(results)} PDF/X-4:2010 sheet(s) — all self-audits PASSED."
+                    f"Completed {len(results)} PDF/X-4 & TIFF ({resolution_dpi} dpi) sheet(s) — "
+                    f"logged to {GHOSTSCRIPT_LOG_FILENAME}."
                 )
-                self._show_completion_dialog(results, output_desc)
+                self._show_completion_dialog(results, output_desc, resolution_dpi)
                 finished = True
 
             elif kind == "cancelled":
@@ -3035,14 +3346,14 @@ class PhotoCalendarApp:
                 err_text = str(msg[1])
                 partial_results: list[GeneratedSheetResult] = msg[2]  # type: ignore[assignment]
                 self._finish_generation_state()
-                self.status_var.set("PDF generation aborted due to an error.")
+                self.status_var.set("PDF creation / rasterization aborted due to an error.")
                 prefix = (
                     f"Completed {len(partial_results)} sheet(s) before error.\n\n"
                     if partial_results
                     else ""
                 )
                 messagebox.showerror(
-                    "PDF/X-4 Generation Error",
+                    "PDF/X-4 & Rasterization Error",
                     f"{prefix}{err_text}",
                     parent=self.root,
                 )
@@ -3059,25 +3370,27 @@ class PhotoCalendarApp:
         self,
         results: list[GeneratedSheetResult],
         output_profile_desc: str,
+        resolution_dpi: int,
     ) -> None:
         lines = [
-            f"Generated and verified {len(results)} PDF/X-4:2010 sheet(s) for {self.calendar_year}:",
+            f"Generated, verified, and rasterized {len(results)} sheet(s) for {self.calendar_year} ({resolution_dpi} dpi):",
             f"OutputIntent: {output_profile_desc}",
             "",
         ]
         for res in results:
+            tiff_part = f", {res.output_tiff_path.name}" if res.output_tiff_path is not None else ""
             lines.append(
                 f"• {res.slot_label} ({res.source_format} {res.bits_per_component}-bit, "
-                f"{res.source_icc_description}) → {res.output_pdf_path.name}"
+                f"{res.source_icc_description}) → {res.output_pdf_path.name}{tiff_part}"
             )
         out_dirs = sorted({str(r.output_pdf_path.parent) for r in results})
         lines.append("")
-        lines.append("Output folder(s):")
+        lines.append(f"Output folder(s) (includes {GHOSTSCRIPT_LOG_FILENAME}):")
         for d in out_dirs:
             lines.append(f"  {d}")
 
         messagebox.showinfo(
-            "PDF/X-4 Generation Complete",
+            "PDF/X-4 & Rasterization Complete",
             "\n".join(lines),
             parent=self.root,
         )
@@ -3087,8 +3400,9 @@ class PhotoCalendarApp:
         self._is_loading_thumbnails = False
         if self._is_generating:
             confirm = messagebox.askyesno(
-                "Generation in Progress",
-                "PDF generation is still running.\n\nStop after the current sheet and close Photo Calendar?",
+                "Operation in Progress",
+                "PDF generation / Ghostscript rasterization is still running.\n\n"
+                "Stop and close Photo Calendar?",
                 parent=self.root,
             )
             if not confirm:

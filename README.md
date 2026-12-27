@@ -15,8 +15,10 @@ A single-file Windows 11 High-DPI desktop application for generating strictly co
 - **Exact-Millimeter Typography & Bavarian Holidays:**
   - Positions every month and day token by exact glyph advance widths and millimeter gaps (no space characters, no font auto-shrinking), highlighting Sundays and Bavarian fixed/movable bank holidays.
   - Cover sheet (`month13`) centers the 4-digit target calendar year inside the bottom overlay bar.
+- **Ghostscript PDF Diagnosis & 48-Bit LZW TIFF Rasterization:**
+  - Automatically runs a Ghostscript diagnostic pass (`-sDEVICE=nullpage -dPDFINFO`) followed by 48-bit LZW TIFF rasterization (`-sDEVICE=tiff48nc -sCompression=lzw -dUsePDFX3Profile=0 -dBlackPtComp=1`) at the user-selected printer resolution (`-r300`..`-r720`), recording all console output to `ghostscript.log` in the temporary output folder.
 - **Windows 11 High-DPI Tkinter GUI:**
-  - Per-Monitor v2 DPI scaling, embedded SVG application icon (`resvg-py`), progressive background-decoded 13-slot `3:2` thumbnail grid, Windows printer discovery (`pywin32`), and threaded non-blocking PDF generation.
+  - Per-Monitor v2 DPI scaling, embedded SVG application icon (`resvg-py`), progressive background-decoded 13-slot `3:2` thumbnail grid, Windows printer discovery (`pywin32`), and threaded non-blocking PDF generation & Ghostscript rasterization.
 
 ## Requirements
 
@@ -30,8 +32,8 @@ uv run calendar_page.py
 ```
 
 1. Click **Load Images…** and select JPEG or TIFF files whose filenames include `month01`..`month13`, `month_01`..`month_13`, or `month-01`..`month-13` (`01`–`12` = January–December, `13` = Cover).
-2. Verify or browse for your **Printer Colour Profile** (`.icc` / `.icm`).
-3. Click **Create PDFs**. Each generated and audited PDF/X-4 sheet is saved alongside its source image as `<source_image_stem>.pdf`.
+2. Verify or browse for your **Printer Colour Profile** (`.icc` / `.icm`) and **Ghostscript path** (`gswin64c.exe`).
+3. Click **Create PDF Files and Rasterize**. Each batch creates a unique `temp` subfolder (`temp`, `temp (1)`, `temp (2)`, …) inside the source image directory, saves the generated and audited PDF/X-4 sheets (`<source_image_stem>.pdf`), diagnoses and rasterizes each sheet via Ghostscript to `<source_image_stem>.tiff`, and writes all Ghostscript console output to `ghostscript.log`.
 
 ## License
 
