@@ -28,10 +28,12 @@ RGB JPEG and 8/16-bit TIFF photographs:
 
 from __future__ import annotations
 
+import base64
 import calendar
 from collections.abc import Callable
 import ctypes
-from dataclasses import dataclass, replace
+from ctypes import wintypes
+from dataclasses import dataclass, field, replace
 import datetime
 from decimal import Decimal
 import hashlib
@@ -80,8 +82,6 @@ PLACEHOLDER_PROFILE = "Please select printer colour profile"
 PLACEHOLDER_GHOSTSCRIPT = "Please select path name for ghostscript"
 
 # Rasterization & printing configuration constants
-PRINTER_RESOLUTION_DPI = 720
-PRINTER_RESOLUTION_OPTIONS: tuple[str, ...] = ("300 dpi", "360 dpi", "600 dpi", "720 dpi")
 IMAGE_RENDERING_INTENT_OPTIONS: tuple[str, ...] = ("Relative", "Perceptual")
 DEFAULT_IMAGE_RENDERING_INTENT = "Relative"
 DEFAULT_BLACK_POINT_COMPENSATION = True
@@ -291,13 +291,139 @@ class GeneratedSheetResult:
 
 
 @dataclass(frozen=True)
+class PrinterDpi:
+    """Horizontal and vertical raster resolution (DPI) queried from a Windows printer driver."""
+
+    xdpi: int
+    ydpi: int
+
+    def __post_init__(self) -> None:
+        if self.xdpi <= 0 or self.ydpi <= 0:
+            raise ValueError(
+                f"Printer DPI values must be positive; got {self.xdpi} x {self.ydpi}."
+            )
+
+    @property
+    def ghostscript_r_flag(self) -> str:
+        if self.xdpi == self.ydpi:
+            return f"-r{self.xdpi}"
+        return f"-r{self.xdpi}x{self.ydpi}"
+
+    @property
+    def display_label(self) -> str:
+        if self.xdpi == self.ydpi:
+            return f"{self.xdpi} dpi"
+        return f"{self.xdpi}x{self.ydpi} dpi"
+
+
+@dataclass(frozen=True)
+class PrinterDriverSettings:
+    """Persisted Windows DEVMODEW configuration and human-readable summary for a printer."""
+
+    devmode_base64: str
+    xdpi: int | None = None
+    ydpi: int | None = None
+    orientation: str | None = None
+    paper_size_code: int | None = None
+    paper_width_mm: float | None = None
+    paper_length_mm: float | None = None
+    form_name: str | None = None
+
+    def decode_devmode_bytes(self) -> bytes | None:
+        if not self.devmode_base64:
+            return None
+        try:
+            raw = base64.b64decode(self.devmode_base64.encode("ascii"), validate=True)
+            return raw if len(raw) >= 72 else None
+        except Exception:
+            return None
+
+    def format_summary(self) -> str:
+        parts: list[str] = []
+        if self.xdpi is not None and self.ydpi is not None and self.xdpi > 0 and self.ydpi > 0:
+            if self.xdpi == self.ydpi:
+                parts.append(f"{self.xdpi} dpi")
+            else:
+                parts.append(f"{self.xdpi}×{self.ydpi} dpi")
+        if self.orientation:
+            parts.append(self.orientation.capitalize())
+        if (
+            self.paper_width_mm is not None
+            and self.paper_length_mm is not None
+            and self.paper_width_mm > 0
+            and self.paper_length_mm > 0
+        ):
+            parts.append(f"{self.paper_width_mm:.1f} × {self.paper_length_mm:.1f} mm")
+        elif self.form_name:
+            parts.append(self.form_name)
+        return " · ".join(parts)
+
+    def to_json_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {}
+        if self.xdpi is not None:
+            payload["xdpi"] = self.xdpi
+        if self.ydpi is not None:
+            payload["ydpi"] = self.ydpi
+        if self.orientation is not None:
+            payload["orientation"] = self.orientation
+        if self.paper_size_code is not None:
+            payload["paper_size_code"] = self.paper_size_code
+        if self.paper_width_mm is not None:
+            payload["paper_width_mm"] = round(self.paper_width_mm, 2)
+        if self.paper_length_mm is not None:
+            payload["paper_length_mm"] = round(self.paper_length_mm, 2)
+        if self.form_name:
+            payload["form_name"] = self.form_name
+        payload["devmode_base64"] = self.devmode_base64
+        return payload
+
+    @classmethod
+    def from_json_dict(cls, data: dict[str, object]) -> PrinterDriverSettings | None:
+        raw_b64 = data.get("devmode_base64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            return None
+        candidate_b64 = raw_b64.strip()
+        try:
+            decoded = base64.b64decode(candidate_b64.encode("ascii"), validate=True)
+        except Exception:
+            return None
+        if len(decoded) < 72:
+            return None
+
+        def _opt_int(key: str) -> int | None:
+            val = data.get(key)
+            return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+        def _opt_float(key: str) -> float | None:
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+            return None
+
+        def _opt_str(key: str) -> str | None:
+            val = data.get(key)
+            return val.strip() if isinstance(val, str) and val.strip() else None
+
+        return cls(
+            devmode_base64=candidate_b64,
+            xdpi=_opt_int("xdpi"),
+            ydpi=_opt_int("ydpi"),
+            orientation=_opt_str("orientation"),
+            paper_size_code=_opt_int("paper_size_code"),
+            paper_width_mm=_opt_float("paper_width_mm"),
+            paper_length_mm=_opt_float("paper_length_mm"),
+            form_name=_opt_str("form_name"),
+        )
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Persisted user GUI configuration stored in config.json next to calendar_page.py."""
 
     country_region: str = DEFAULT_CALENDAR_LOCATION
     layout: str = DEFAULT_LAYOUT_NAME
-    printer_resolution: str = f"{PRINTER_RESOLUTION_DPI} dpi"
     printer: str = PLACEHOLDER_PRINTER
+    printer_settings: dict[str, PrinterDriverSettings] = field(default_factory=dict)
     printer_colour_profile: str = PLACEHOLDER_PROFILE
     rendering_intent_images: str = DEFAULT_IMAGE_RENDERING_INTENT
     black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION
@@ -341,13 +467,20 @@ def load_app_config(config_path: Path = CONFIG_FILE_PATH) -> AppConfig:
     raw_bpc = raw_data.get("black_point_compensation")
     bpc = raw_bpc if isinstance(raw_bpc, bool) else defaults.black_point_compensation
 
+    parsed_printer_settings: dict[str, PrinterDriverSettings] = {}
+    raw_ps = raw_data.get("printer_settings")
+    if isinstance(raw_ps, dict):
+        for p_name, p_val in raw_ps.items():
+            if isinstance(p_name, str) and p_name.strip() and isinstance(p_val, dict):
+                entry = PrinterDriverSettings.from_json_dict(p_val)
+                if entry is not None:
+                    parsed_printer_settings[p_name.strip()] = entry
+
     return AppConfig(
         country_region=_read_choice("country_region", COUNTRY_OPTIONS, defaults.country_region),
         layout=_read_choice("layout", LAYOUT_OPTIONS, defaults.layout),
-        printer_resolution=_read_choice(
-            "printer_resolution", PRINTER_RESOLUTION_OPTIONS, defaults.printer_resolution
-        ),
         printer=_read_text_or_placeholder("printer", PLACEHOLDER_PRINTER),
+        printer_settings=parsed_printer_settings,
         printer_colour_profile=_read_text_or_placeholder(
             "printer_colour_profile", PLACEHOLDER_PROFILE
         ),
@@ -362,12 +495,15 @@ def load_app_config(config_path: Path = CONFIG_FILE_PATH) -> AppConfig:
 
 
 def save_app_config(config: AppConfig, config_path: Path = CONFIG_FILE_PATH) -> None:
-    """Persist current GUI settings to config.json in the application directory."""
+    """Persist current GUI settings (including serialized printer DEVMODEs) to config.json."""
     payload = {
         "country_region": config.country_region,
         "layout": config.layout,
-        "printer_resolution": config.printer_resolution,
         "printer": config.printer,
+        "printer_settings": {
+            p_name: p_entry.to_json_dict()
+            for p_name, p_entry in config.printer_settings.items()
+        },
         "printer_colour_profile": config.printer_colour_profile,
         "rendering_intent_images": config.rendering_intent_images,
         "black_point_compensation": config.black_point_compensation,
@@ -455,8 +591,312 @@ def is_sunday_or_bankholiday(d: datetime.date) -> bool:
 
 
 # ==============================================================================
-# Windows Printer Enumeration
+# Windows Printer Enumeration, DEVMODEW Configuration, & DPI Querying
 # ==============================================================================
+
+_DM_OUT_BUFFER = 0x0002
+_DM_IN_PROMPT = 0x0004
+_DM_IN_BUFFER = 0x0008
+_IDOK = 1
+_IDCANCEL = 2
+_GDI_LOGPIXELSX = 88
+_GDI_LOGPIXELSY = 90
+
+
+class _DEVMODEW_HEAD(ctypes.Structure):
+    """Standard 220-byte Win32 Unicode DEVMODEW public header (followed by dmDriverExtra bytes)."""
+
+    _fields_ = [
+        ("dmDeviceName", wintypes.WCHAR * 32),
+        ("dmSpecVersion", wintypes.WORD),
+        ("dmDriverVersion", wintypes.WORD),
+        ("dmSize", wintypes.WORD),
+        ("dmDriverExtra", wintypes.WORD),
+        ("dmFields", wintypes.DWORD),
+        ("dmOrientation", ctypes.c_short),
+        ("dmPaperSize", ctypes.c_short),
+        ("dmPaperLength", ctypes.c_short),
+        ("dmPaperWidth", ctypes.c_short),
+        ("dmScale", ctypes.c_short),
+        ("dmCopies", ctypes.c_short),
+        ("dmDefaultSource", ctypes.c_short),
+        ("dmPrintQuality", ctypes.c_short),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", wintypes.WCHAR * 32),
+        ("dmLogPixels", wintypes.WORD),
+        ("dmBitsPerPel", wintypes.DWORD),
+        ("dmPelsWidth", wintypes.DWORD),
+        ("dmPelsHeight", wintypes.DWORD),
+        ("dmDisplayFlags", wintypes.DWORD),
+        ("dmDisplayFrequency", wintypes.DWORD),
+        ("dmICMMethod", wintypes.DWORD),
+        ("dmICMIntent", wintypes.DWORD),
+        ("dmMediaType", wintypes.DWORD),
+        ("dmDitherType", wintypes.DWORD),
+        ("dmReserved1", wintypes.DWORD),
+        ("dmReserved2", wintypes.DWORD),
+        ("dmPanningWidth", wintypes.DWORD),
+        ("dmPanningHeight", wintypes.DWORD),
+    ]
+
+
+def _parse_devmode_head(devmode_bytes: bytes) -> _DEVMODEW_HEAD:
+    head_size = ctypes.sizeof(_DEVMODEW_HEAD)
+    padded = devmode_bytes[:head_size].ljust(head_size, b"\x00")
+    return _DEVMODEW_HEAD.from_buffer_copy(padded)
+
+
+def _extract_dpi_from_devmode_head(head: _DEVMODEW_HEAD) -> PrinterDpi | None:
+    if head.dmPrintQuality > 0:
+        xdpi = int(head.dmPrintQuality)
+        ydpi = int(head.dmYResolution) if head.dmYResolution > 0 else xdpi
+        return PrinterDpi(xdpi=xdpi, ydpi=ydpi)
+    if head.dmYResolution > 0:
+        res = int(head.dmYResolution)
+        return PrinterDpi(xdpi=res, ydpi=res)
+    if head.dmLogPixels > 0:
+        res = int(head.dmLogPixels)
+        return PrinterDpi(xdpi=res, ydpi=res)
+    return None
+
+
+def _get_winspool_and_gdi32() -> tuple[ctypes.WinDLL, ctypes.WinDLL]:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows printer configuration requires Windows (win32).")
+
+    winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+    winspool.OpenPrinterW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.LPVOID,
+    ]
+    winspool.OpenPrinterW.restype = wintypes.BOOL
+    winspool.ClosePrinter.argtypes = [wintypes.HANDLE]
+    winspool.ClosePrinter.restype = wintypes.BOOL
+    winspool.DocumentPropertiesW.argtypes = [
+        wintypes.HWND,
+        wintypes.HANDLE,
+        wintypes.LPCWSTR,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    winspool.DocumentPropertiesW.restype = ctypes.c_long
+
+    gdi32 = ctypes.WinDLL("gdi32.dll", use_last_error=True)
+    gdi32.CreateDCW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPVOID,
+    ]
+    gdi32.CreateDCW.restype = wintypes.HDC
+    gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.GetDeviceCaps.restype = ctypes.c_int
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    return winspool, gdi32
+
+
+def _query_dpi_from_printer_dc_or_devmode(
+    gdi32: ctypes.WinDLL,
+    printer_name: str,
+    devmode_bytes: bytes,
+) -> PrinterDpi:
+    """Query horizontal/vertical DPI from a GDI Printer DC, falling back to DEVMODEW header fields."""
+    dev_buf = ctypes.create_string_buffer(devmode_bytes, len(devmode_bytes))
+    hdc = gdi32.CreateDCW("WINSPOOL", printer_name, None, dev_buf)
+    if hdc:
+        try:
+            xdpi = int(gdi32.GetDeviceCaps(hdc, _GDI_LOGPIXELSX))
+            ydpi = int(gdi32.GetDeviceCaps(hdc, _GDI_LOGPIXELSY))
+        finally:
+            gdi32.DeleteDC(hdc)
+        if xdpi > 0 and ydpi > 0:
+            return PrinterDpi(xdpi=xdpi, ydpi=ydpi)
+
+    fallback_dpi = _extract_dpi_from_devmode_head(_parse_devmode_head(devmode_bytes))
+    if fallback_dpi is not None:
+        return fallback_dpi
+
+    raise RuntimeError(
+        f"Could not determine a valid DPI resolution from printer driver '{printer_name}'."
+    )
+
+
+def _build_printer_driver_settings(
+    devmode_bytes: bytes,
+    dpi: PrinterDpi | None,
+) -> PrinterDriverSettings:
+    head = _parse_devmode_head(devmode_bytes)
+    resolved_dpi = dpi if dpi is not None else _extract_dpi_from_devmode_head(head)
+
+    if head.dmOrientation == 1:
+        orientation: str | None = "portrait"
+    elif head.dmOrientation == 2:
+        orientation = "landscape"
+    else:
+        orientation = None
+
+    paper_size_code = int(head.dmPaperSize) if head.dmPaperSize > 0 else None
+    paper_width_mm = round(float(head.dmPaperWidth) / 10.0, 2) if head.dmPaperWidth > 0 else None
+    paper_length_mm = round(float(head.dmPaperLength) / 10.0, 2) if head.dmPaperLength > 0 else None
+    form_name = head.dmFormName.strip() or None
+
+    return PrinterDriverSettings(
+        devmode_base64=base64.b64encode(devmode_bytes).decode("ascii"),
+        xdpi=resolved_dpi.xdpi if resolved_dpi is not None else None,
+        ydpi=resolved_dpi.ydpi if resolved_dpi is not None else None,
+        orientation=orientation,
+        paper_size_code=paper_size_code,
+        paper_width_mm=paper_width_mm,
+        paper_length_mm=paper_length_mm,
+        form_name=form_name,
+    )
+
+
+def _validate_or_default_devmode_bytes(
+    winspool: ctypes.WinDLL,
+    h_printer: wintypes.HANDLE,
+    printer_name: str,
+    saved_devmode_bytes: bytes | None,
+) -> tuple[bytes, int]:
+    """Validate saved_devmode_bytes through the printer driver, or obtain default DEVMODEW bytes."""
+    cb_needed = int(winspool.DocumentPropertiesW(None, h_printer, printer_name, None, None, 0))
+    if cb_needed < 72:
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Printer driver '{printer_name}' reported an invalid DEVMODE buffer size "
+            f"({cb_needed} bytes; Win32 error {err})."
+        )
+
+    if saved_devmode_bytes is not None and len(saved_devmode_bytes) >= 72:
+        head = _parse_devmode_head(saved_devmode_bytes)
+        if head.dmSize >= 72 and int(head.dmSize) + int(head.dmDriverExtra) <= len(saved_devmode_bytes):
+            in_size = max(cb_needed, len(saved_devmode_bytes))
+            in_buf = ctypes.create_string_buffer(in_size)
+            ctypes.memmove(in_buf, saved_devmode_bytes, len(saved_devmode_bytes))
+            out_buf = ctypes.create_string_buffer(cb_needed)
+            rc = int(
+                winspool.DocumentPropertiesW(
+                    None,
+                    h_printer,
+                    printer_name,
+                    out_buf,
+                    in_buf,
+                    _DM_IN_BUFFER | _DM_OUT_BUFFER,
+                )
+            )
+            if rc == _IDOK:
+                return out_buf.raw, cb_needed
+            LOGGER.warning(
+                "Saved DEVMODE for '%s' was not accepted by driver (rc=%d); falling back to defaults.",
+                printer_name,
+                rc,
+            )
+
+    out_buf = ctypes.create_string_buffer(cb_needed)
+    rc = int(
+        winspool.DocumentPropertiesW(
+            None,
+            h_printer,
+            printer_name,
+            out_buf,
+            None,
+            _DM_OUT_BUFFER,
+        )
+    )
+    if rc != _IDOK:
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not read default DEVMODE settings from printer '{printer_name}' "
+            f"(rc={rc}, Win32 error {err})."
+        )
+    return out_buf.raw, cb_needed
+
+
+def query_printer_dpi_and_settings(
+    printer_name: str,
+    saved_devmode_bytes: bytes | None = None,
+) -> tuple[PrinterDpi, PrinterDriverSettings]:
+    """Query active horizontal & vertical DPI and validated DEVMODE settings from a Windows printer."""
+    winspool, gdi32 = _get_winspool_and_gdi32()
+    h_printer = wintypes.HANDLE()
+    if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not open Windows printer '{printer_name}' (Win32 error {err})."
+        )
+
+    try:
+        validated_bytes, _cb = _validate_or_default_devmode_bytes(
+            winspool, h_printer, printer_name, saved_devmode_bytes
+        )
+    finally:
+        winspool.ClosePrinter(h_printer)
+
+    dpi = _query_dpi_from_printer_dc_or_devmode(gdi32, printer_name, validated_bytes)
+    settings = _build_printer_driver_settings(validated_bytes, dpi)
+    return dpi, settings
+
+
+def configure_printer_interactive(
+    parent_hwnd: int | None,
+    printer_name: str,
+    saved_devmode_bytes: bytes | None = None,
+) -> tuple[PrinterDriverSettings, PrinterDpi | None] | None:
+    """Open the native Windows Printing Preferences dialog and return updated settings (or None on Cancel)."""
+    winspool, gdi32 = _get_winspool_and_gdi32()
+    h_printer = wintypes.HANDLE()
+    if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not open Windows printer '{printer_name}' (Win32 error {err})."
+        )
+
+    try:
+        base_bytes, cb_needed = _validate_or_default_devmode_bytes(
+            winspool, h_printer, printer_name, saved_devmode_bytes
+        )
+        in_buf = ctypes.create_string_buffer(base_bytes, cb_needed)
+        out_buf = ctypes.create_string_buffer(cb_needed)
+        rc = int(
+            winspool.DocumentPropertiesW(
+                parent_hwnd or None,
+                h_printer,
+                printer_name,
+                out_buf,
+                in_buf,
+                _DM_IN_BUFFER | _DM_IN_PROMPT | _DM_OUT_BUFFER,
+            )
+        )
+        if rc == _IDCANCEL:
+            return None
+        if rc != _IDOK:
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"Printer configuration dialog failed for '{printer_name}' "
+                f"(rc={rc}, Win32 error {err})."
+            )
+        updated_bytes = out_buf.raw
+    finally:
+        winspool.ClosePrinter(h_printer)
+
+    dpi: PrinterDpi | None = None
+    try:
+        dpi = _query_dpi_from_printer_dc_or_devmode(gdi32, printer_name, updated_bytes)
+    except Exception as exc:
+        LOGGER.warning("Could not query GDI DPI after configuring '%s': %s", printer_name, exc)
+
+    settings = _build_printer_driver_settings(updated_bytes, dpi)
+    if dpi is None and settings.xdpi and settings.ydpi:
+        dpi = PrinterDpi(xdpi=settings.xdpi, ydpi=settings.ydpi)
+    return settings, dpi
+
 
 def enumerate_windows_printers() -> tuple[list[str], str | None]:
     """Enumerate installed local and network Windows printers and detect the default printer."""
@@ -1977,17 +2417,13 @@ class GhostscriptCancelledError(Exception):
     """Raised when an in-flight Ghostscript invocation is cancelled by the user."""
 
 
-def parse_printer_resolution_dpi(resolution_text: str) -> int:
-    """Parse an integer DPI value from a GUI resolution option such as '720 dpi'."""
-    match = re.fullmatch(r"\s*(\d+)\s*(?:dpi)?\s*", resolution_text, flags=re.IGNORECASE)
-    if match is None:
-        raise ValueError(
-            f"Invalid Printer Resolution {resolution_text!r} (expected format like '720 dpi')."
-        )
-    dpi = int(match.group(1))
-    if dpi <= 0:
-        raise ValueError(f"Printer Resolution DPI must be positive; got {dpi}.")
-    return dpi
+def _coerce_printer_dpi(resolution_dpi: int | PrinterDpi) -> PrinterDpi:
+    """Coerce an int DPI or PrinterDpi instance into a validated PrinterDpi."""
+    if isinstance(resolution_dpi, PrinterDpi):
+        return resolution_dpi
+    if isinstance(resolution_dpi, int) and not isinstance(resolution_dpi, bool):
+        return PrinterDpi(xdpi=resolution_dpi, ydpi=resolution_dpi)
+    raise TypeError(f"Expected int or PrinterDpi for resolution_dpi; got {resolution_dpi!r}.")
 
 
 def build_ghostscript_diagnosis_args(ghostscript_path: Path, pdf_path: Path) -> list[str]:
@@ -2007,11 +2443,12 @@ def build_ghostscript_rasterize_args(
     ghostscript_path: Path,
     pdf_path: Path,
     output_tiff_path: Path,
-    resolution_dpi: int,
+    resolution_dpi: int | PrinterDpi,
     *,
     black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION,
 ) -> list[str]:
     """Build Ghostscript command-line arguments for 48-bit LZW TIFF rasterization."""
+    resolved_dpi = _coerce_printer_dpi(resolution_dpi)
     # Escape literal '%' as '%%' because Ghostscript parses -sOutputFile as a printf format string
     gs_safe_output_tif = str(output_tiff_path).replace("%", "%%")
     bpc_arg = "-dBlackPtComp=1" if black_point_compensation else "-dBlackPtComp=0"
@@ -2021,7 +2458,7 @@ def build_ghostscript_rasterize_args(
         "-dNOPAUSE",
         "-sDEVICE=tiff48nc",
         "-sCompression=lzw",
-        f"-r{resolution_dpi}",
+        resolved_dpi.ghostscript_r_flag,
         "-dTextAlphaBits=1",
         "-dGraphicsAlphaBits=1",
         "-dUsePDFX3Profile=0",
@@ -2111,7 +2548,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     *,
     ghostscript_path: Path,
     pdf_path: Path,
-    resolution_dpi: int,
+    resolution_dpi: int | PrinterDpi,
     black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION,
     output_tiff_path: Path | None = None,
     log_path: Path | None = None,
@@ -2125,8 +2562,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
         )
     if not pdf_path.is_file():
         raise FileNotFoundError(f"PDF file to rasterize does not exist on disk: {pdf_path}")
-    if resolution_dpi <= 0:
-        raise ValueError(f"Printer resolution DPI must be positive; got {resolution_dpi}.")
+    resolved_dpi = _coerce_printer_dpi(resolution_dpi)
 
     resolved_tiff_path = pdf_path.with_suffix(".tiff") if output_tiff_path is None else output_tiff_path
     resolved_log_path = (
@@ -2160,7 +2596,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
         ghostscript_path=ghostscript_path,
         pdf_path=pdf_path,
         output_tiff_path=resolved_tiff_path,
-        resolution_dpi=resolution_dpi,
+        resolution_dpi=resolved_dpi,
         black_point_compensation=black_point_compensation,
     )
     try:
@@ -2176,7 +2612,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     _append_ghostscript_log_entry(
         resolved_log_path,
         stage_title=(
-            f"Rasterization (tiff48nc, {resolution_dpi} dpi): "
+            f"Rasterization (tiff48nc, {resolved_dpi.display_label}): "
             f"{pdf_path.name} -> {resolved_tiff_path.name}"
         ),
         command=raster_cmd,
@@ -2545,11 +2981,11 @@ class PhotoCalendarApp:
 
         # Load persisted GUI configuration (or first-run defaults if config.json does not exist)
         loaded_cfg = load_app_config(self._config_path)
+        self._printer_settings: dict[str, PrinterDriverSettings] = dict(loaded_cfg.printer_settings)
 
         # Tk Variables
         self.country_var = tk.StringVar(master=self.root, value=loaded_cfg.country_region)
         self.layout_var = tk.StringVar(master=self.root, value=loaded_cfg.layout)
-        self.resolution_var = tk.StringVar(master=self.root, value=loaded_cfg.printer_resolution)
         self.profile_path_var = tk.StringVar(
             master=self.root, value=loaded_cfg.printer_colour_profile
         )
@@ -2563,6 +2999,7 @@ class PhotoCalendarApp:
             master=self.root, value=loaded_cfg.ghostscript_path
         )
         self.printer_var = tk.StringVar(master=self.root, value=loaded_cfg.printer)
+        self.printer_summary_var = tk.StringVar(master=self.root, value="")
         self.year_display_var = tk.StringVar(
             master=self.root,
             value=f"{self.calendar_year}",
@@ -2576,6 +3013,7 @@ class PhotoCalendarApp:
         self._configure_styles()
         self._build_ui()
         self._populate_printers(loaded_cfg.printer)
+        self._refresh_printer_settings_summary()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
 
@@ -2746,7 +3184,7 @@ class PhotoCalendarApp:
         )
         self.year_value_label.grid(row=0, column=3, sticky=tk.W, pady=row_pad_y)
 
-        # Row 1: Layout & Printer Resolution
+        # Row 1: Layout
         ttk.Label(cfg_frame, text="Layout:").grid(
             row=1, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
@@ -2758,17 +3196,6 @@ class PhotoCalendarApp:
         )
         self.layout_combo.grid(row=1, column=1, sticky=tk.EW, padx=(0, self._px(18)), pady=row_pad_y)
 
-        ttk.Label(cfg_frame, text="Printer Resolution:").grid(
-            row=1, column=2, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
-        )
-        self.resolution_combo = ttk.Combobox(
-            cfg_frame,
-            textvariable=self.resolution_var,
-            values=list(PRINTER_RESOLUTION_OPTIONS),
-            state="readonly",
-        )
-        self.resolution_combo.grid(row=1, column=3, sticky=tk.EW, pady=row_pad_y)
-
         # Row 2: Printer (Windows Local & Network Printers)
         ttk.Label(cfg_frame, text="Printer:").grid(
             row=2, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
@@ -2779,13 +3206,34 @@ class PhotoCalendarApp:
             state="readonly",
         )
         self.printer_combo.grid(row=2, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+        self.printer_combo.bind("<<ComboboxSelected>>", self._on_printer_selected, add="+")
 
-        # Row 3: Printer Colour Profile (Read-only path display + Browse…)
+        # Row 3: Configure Printer button (directly below Printer selector) & read-only summary
+        printer_cfg_row = ttk.Frame(cfg_frame)
+        printer_cfg_row.grid(row=3, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+
+        self.configure_printer_btn = ttk.Button(
+            printer_cfg_row,
+            text="Configure Printer",
+            style="Toolbar.TButton",
+            command=self.on_configure_printer,
+        )
+        self.configure_printer_btn.pack(side=tk.LEFT)
+
+        self.printer_summary_label = ttk.Label(
+            printer_cfg_row,
+            textvariable=self.printer_summary_var,
+            foreground="#475569",
+            font=("Segoe UI", 8),
+        )
+        self.printer_summary_label.pack(side=tk.LEFT, padx=(self._px(10), 0))
+
+        # Row 4: Printer Colour Profile (Read-only path display + Browse…)
         ttk.Label(cfg_frame, text="Printer Colour Profile:").grid(
-            row=3, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+            row=4, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
         profile_row = ttk.Frame(cfg_frame)
-        profile_row.grid(row=3, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+        profile_row.grid(row=4, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
         profile_row.columnconfigure(0, weight=1)
 
         self.profile_entry = ttk.Entry(
@@ -2804,9 +3252,9 @@ class PhotoCalendarApp:
         )
         self.browse_profile_btn.grid(row=0, column=1, sticky=tk.E)
 
-        # Row 4: Rendering Intent (images) & Black Point Compensation
+        # Row 5: Rendering Intent (images) & Black Point Compensation
         ttk.Label(cfg_frame, text="Rendering Intent (images):").grid(
-            row=4, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+            row=5, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
         self.rendering_intent_combo = ttk.Combobox(
             cfg_frame,
@@ -2815,7 +3263,7 @@ class PhotoCalendarApp:
             state="readonly",
         )
         self.rendering_intent_combo.grid(
-            row=4, column=1, sticky=tk.EW, padx=(0, self._px(18)), pady=row_pad_y
+            row=5, column=1, sticky=tk.EW, padx=(0, self._px(18)), pady=row_pad_y
         )
 
         self.bpc_checkbutton = ttk.Checkbutton(
@@ -2823,14 +3271,14 @@ class PhotoCalendarApp:
             text="Black Point Compensation",
             variable=self.black_point_compensation_var,
         )
-        self.bpc_checkbutton.grid(row=4, column=2, columnspan=2, sticky=tk.W, pady=row_pad_y)
+        self.bpc_checkbutton.grid(row=5, column=2, columnspan=2, sticky=tk.W, pady=row_pad_y)
 
-        # Row 5: Ghostscript path (Read-only path display + Browse…)
+        # Row 6: Ghostscript path (Read-only path display + Browse…)
         ttk.Label(cfg_frame, text="Ghostscript path:").grid(
-            row=5, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+            row=6, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
         gs_row = ttk.Frame(cfg_frame)
-        gs_row.grid(row=5, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+        gs_row.grid(row=6, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
         gs_row.columnconfigure(0, weight=1)
 
         self.ghostscript_entry = ttk.Entry(
@@ -2905,6 +3353,12 @@ class PhotoCalendarApp:
             self.printer_combo.configure(values=[PLACEHOLDER_PRINTER], state="disabled")
             self.printer_var.set(PLACEHOLDER_PRINTER)
 
+    def _get_selected_printer_name(self) -> str | None:
+        raw = self.printer_var.get().strip()
+        if _is_placeholder_or_empty(raw, PLACEHOLDER_PRINTER):
+            return None
+        return raw
+
     def _get_selected_profile_path(self) -> Path | None:
         raw = self.profile_path_var.get().strip()
         if _is_placeholder_or_empty(raw, PLACEHOLDER_PROFILE):
@@ -2917,6 +3371,95 @@ class PhotoCalendarApp:
             return None
         return Path(raw)
 
+    def _refresh_printer_settings_summary(self) -> None:
+        printer_name = self._get_selected_printer_name()
+        if printer_name is None:
+            self.printer_summary_var.set("")
+            return
+        entry = self._printer_settings.get(printer_name)
+        if entry is None:
+            self.printer_summary_var.set("")
+            return
+        summary = entry.format_summary()
+        self.printer_summary_var.set(summary)
+
+    def _on_printer_selected(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        self._refresh_printer_settings_summary()
+
+    def _get_toplevel_hwnd(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        try:
+            hwnd = int(self.root.winfo_id())
+            parent_hwnd = int(ctypes.windll.user32.GetParent(hwnd))
+            return parent_hwnd if parent_hwnd != 0 else hwnd
+        except Exception:
+            return None
+
+    def on_configure_printer(self) -> None:
+        if self._is_generating or self._is_loading_thumbnails:
+            return
+
+        printer_name = self._get_selected_printer_name()
+        if printer_name is None:
+            messagebox.showwarning(
+                "Printer Required",
+                "Please select a Printer before clicking Configure Printer.",
+                parent=self.root,
+            )
+            return
+
+        existing_entry = self._printer_settings.get(printer_name)
+        saved_bytes = existing_entry.decode_devmode_bytes() if existing_entry is not None else None
+
+        prev_status = self.status_var.get()
+        self.status_var.set(f"Opening printer configuration for '{printer_name}'…")
+        try:
+            self.root.configure(cursor="watch")
+        except Exception:
+            pass
+        self.root.update_idletasks()
+
+        try:
+            configured = configure_printer_interactive(
+                parent_hwnd=self._get_toplevel_hwnd(),
+                printer_name=printer_name,
+                saved_devmode_bytes=saved_bytes,
+            )
+        except Exception as exc:
+            self.status_var.set(prev_status)
+            messagebox.showerror(
+                "Printer Configuration Error",
+                str(exc),
+                parent=self.root,
+            )
+            return
+        finally:
+            try:
+                self.root.configure(cursor="")
+            except Exception:
+                pass
+
+        if configured is None:
+            self.status_var.set(f"Printer configuration unchanged for '{printer_name}'.")
+            return
+
+        new_settings, dpi = configured
+        self._printer_settings[printer_name] = new_settings
+        self._refresh_printer_settings_summary()
+        if self._persist_config_on_close:
+            self.save_current_config()
+
+        summary = new_settings.format_summary()
+        if summary:
+            self.status_var.set(f"Saved printer settings for '{printer_name}' ({summary}).")
+        elif dpi is not None:
+            self.status_var.set(
+                f"Saved printer settings for '{printer_name}' ({dpi.display_label})."
+            )
+        else:
+            self.status_var.set(f"Saved printer settings for '{printer_name}'.")
+
     def get_current_config(self) -> AppConfig:
         """Snapshot the current GUI configuration state for config.json persistence."""
         printer_val = self.printer_var.get().strip()
@@ -2925,12 +3468,12 @@ class PhotoCalendarApp:
         return AppConfig(
             country_region=self.country_var.get(),
             layout=self.layout_var.get(),
-            printer_resolution=self.resolution_var.get(),
             printer=(
                 PLACEHOLDER_PRINTER
                 if _is_placeholder_or_empty(printer_val, PLACEHOLDER_PRINTER)
                 else printer_val
             ),
+            printer_settings=dict(self._printer_settings),
             printer_colour_profile=(
                 PLACEHOLDER_PROFILE
                 if _is_placeholder_or_empty(profile_val, PLACEHOLDER_PROFILE)
@@ -3294,12 +3837,13 @@ class PhotoCalendarApp:
 
         self.country_combo.configure(state=combo_state)
         self.layout_combo.configure(state=combo_state)
-        self.resolution_combo.configure(state=combo_state)
         self.rendering_intent_combo.configure(state=combo_state)
         if self._has_printers:
             self.printer_combo.configure(state=combo_state)
+            self.configure_printer_btn.configure(state=btn_state)
         else:
             self.printer_combo.configure(state="disabled")
+            self.configure_printer_btn.configure(state="disabled")
 
     def on_create_pdfs(self) -> None:
         if self._is_generating or self._is_loading_thumbnails:
@@ -3319,6 +3863,15 @@ class PhotoCalendarApp:
                 "Missing Calendar Slots",
                 "All 13 slots are required before creating PDF files and rasterizing.\n\nMissing:\n  • "
                 + "\n  • ".join(missing),
+                parent=self.root,
+            )
+            return
+
+        printer_name = self._get_selected_printer_name()
+        if printer_name is None:
+            messagebox.showwarning(
+                "Printer Required",
+                "Please select a Printer so its resolution (DPI) can be queried before creating PDF files and rasterizing.",
                 parent=self.root,
             )
             return
@@ -3352,7 +3905,6 @@ class PhotoCalendarApp:
                 raise FileNotFoundError(
                     f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
                 )
-            resolution_dpi = parse_printer_resolution_dpi(self.resolution_var.get())
             resolve_image_rendering_intent(image_rendering_intent)
             srgb_icc, output_icc = validate_environment_and_profiles(
                 output_profile_path=profile_path,
@@ -3368,6 +3920,10 @@ class PhotoCalendarApp:
             )
             return
 
+        saved_printer_entry = self._printer_settings.get(printer_name)
+        saved_devmode_bytes = (
+            saved_printer_entry.decode_devmode_bytes() if saved_printer_entry is not None else None
+        )
         ordered_jobs = sorted(self.slot_paths.items(), key=lambda kv: kv[0])
 
         self._is_generating = True
@@ -3375,7 +3931,7 @@ class PhotoCalendarApp:
         self._set_controls_enabled(False)
         self.progressbar.configure(maximum=float(len(ordered_jobs)), value=0.0)
         self.status_var.set(
-            f"Starting PDF/X-4 generation and {resolution_dpi} dpi rasterization for {len(ordered_jobs)} sheet(s)…"
+            f"Querying printer resolution (DPI) from '{printer_name}'…"
         )
 
         self._worker_thread = threading.Thread(
@@ -3388,7 +3944,8 @@ class PhotoCalendarApp:
                 "output_icc": output_icc,
                 "font_sizing": font_sizing,
                 "ghostscript_path": ghostscript_path,
-                "resolution_dpi": resolution_dpi,
+                "printer_name": printer_name,
+                "saved_devmode_bytes": saved_devmode_bytes,
                 "image_rendering_intent": image_rendering_intent,
                 "black_point_compensation": black_point_compensation,
             },
@@ -3407,7 +3964,8 @@ class PhotoCalendarApp:
         output_icc: ICCProfileInfo,
         font_sizing: FontSizing,
         ghostscript_path: Path,
-        resolution_dpi: int,
+        printer_name: str,
+        saved_devmode_bytes: bytes | None,
         image_rendering_intent: str,
         black_point_compensation: bool,
     ) -> None:
@@ -3422,6 +3980,16 @@ class PhotoCalendarApp:
             return batch_output_dirs[key]
 
         try:
+            printer_dpi, refreshed_printer_settings = query_printer_dpi_and_settings(
+                printer_name=printer_name,
+                saved_devmode_bytes=saved_devmode_bytes,
+            )
+            self._worker_queue.put((
+                "printer_settings_queried",
+                printer_name,
+                refreshed_printer_settings,
+            ))
+
             for idx, (slot, image_path) in enumerate(jobs, start=1):
                 if self._cancel_event.is_set():
                     self._worker_queue.put(("cancelled", completed))
@@ -3459,13 +4027,16 @@ class PhotoCalendarApp:
                         self._worker_queue.put((
                             "progress",
                             float(_idx - 1) + 0.35,
-                            f"Rasterizing {_slot_en} {calendar_year} at {resolution_dpi} dpi ({_idx}/{total})…",
+                            (
+                                f"Rasterizing {_slot_en} {calendar_year} at "
+                                f"{printer_dpi.display_label} ({_idx}/{total})…"
+                            ),
                         ))
 
                 tiff_path, log_path = diagnose_and_rasterize_pdf_with_ghostscript(
                     ghostscript_path=ghostscript_path,
                     pdf_path=pdf_result.output_pdf_path,
-                    resolution_dpi=resolution_dpi,
+                    resolution_dpi=printer_dpi,
                     black_point_compensation=black_point_compensation,
                     cancel_event=self._cancel_event,
                     on_stage=_report_gs_stage,
@@ -3483,7 +4054,7 @@ class PhotoCalendarApp:
                     f"Completed {slot_en} {calendar_year} ({idx}/{total}).",
                 ))
 
-            self._worker_queue.put(("done", completed, output_icc.description, resolution_dpi))
+            self._worker_queue.put(("done", completed, output_icc.description, printer_dpi))
         except GhostscriptCancelledError:
             self._worker_queue.put(("cancelled", completed))
         except Exception as exc:
@@ -3499,7 +4070,14 @@ class PhotoCalendarApp:
                 break
 
             kind = msg[0]
-            if kind == "progress":
+            if kind == "printer_settings_queried":
+                q_printer_name = str(msg[1])
+                q_settings: PrinterDriverSettings = msg[2]  # type: ignore[assignment]
+                if q_printer_name not in self._printer_settings:
+                    self._printer_settings[q_printer_name] = q_settings
+                    self._refresh_printer_settings_summary()
+
+            elif kind == "progress":
                 completed_val, status_text = msg[1], msg[2]
                 self.progressbar.configure(value=float(completed_val))
                 self.status_var.set(str(status_text))
@@ -3507,14 +4085,14 @@ class PhotoCalendarApp:
             elif kind == "done":
                 results: list[GeneratedSheetResult] = msg[1]  # type: ignore[assignment]
                 output_desc = str(msg[2])
-                resolution_dpi = int(msg[3])  # type: ignore[arg-type]
+                printer_dpi: PrinterDpi = msg[3]  # type: ignore[assignment]
                 self._finish_generation_state()
                 self.progressbar.configure(value=float(len(results)))
                 self.status_var.set(
-                    f"Completed {len(results)} PDF/X-4 & TIFF ({resolution_dpi} dpi) sheet(s) — "
+                    f"Completed {len(results)} PDF/X-4 & TIFF ({printer_dpi.display_label}) sheet(s) — "
                     f"logged to {GHOSTSCRIPT_LOG_FILENAME}."
                 )
-                self._show_completion_dialog(results, output_desc, resolution_dpi)
+                self._show_completion_dialog(results, output_desc, printer_dpi)
                 finished = True
 
             elif kind == "cancelled":
@@ -3551,10 +4129,10 @@ class PhotoCalendarApp:
         self,
         results: list[GeneratedSheetResult],
         output_profile_desc: str,
-        resolution_dpi: int,
+        printer_dpi: PrinterDpi,
     ) -> None:
         lines = [
-            f"Generated, verified, and rasterized {len(results)} sheet(s) for {self.calendar_year} ({resolution_dpi} dpi):",
+            f"Generated, verified, and rasterized {len(results)} sheet(s) for {self.calendar_year} ({printer_dpi.display_label}):",
             f"OutputIntent: {output_profile_desc}",
             "",
         ]
