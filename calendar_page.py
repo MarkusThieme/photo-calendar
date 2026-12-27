@@ -1,0 +1,2967 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "reportlab",
+#     "pikepdf",
+#     "pillow",
+#     "tifffile",
+#     "imagecodecs",
+#     "pywin32",
+#     "resvg-py",
+# ]
+# ///
+"""Photo Calendar — Phase 2 Single-File Windows 11 Tkinter GUI & PDF/X-4:2010 Generator.
+
+Generates strictly color-managed, single-page PDF/X-4:2010 (ISO 15930-7) calendar
+sheets (months 01..12 plus cover sheet month 13) on Windows 11 from tagged 3-channel
+RGB JPEG and 8/16-bit TIFF photographs:
+  - Lossless JPEG (/DCTDecode, 8-bit) and lossless 8/16-bit RGB TIFF (/FlateDecode,
+    big-endian 16-bit) embedding without pixel resampling or color conversion.
+  - Per-object ICC rendering intents: source photograph with embedded ICC profile
+    and /Perceptual intent; semi-transparent bottom bar (/ca 0.5) and exact-mm
+    Calibri typography in /ICCBased sRGB with /RelativeColorimetric intent.
+  - Page /Group transparency blending space, printer /OutputIntents (/S /GTS_PDFX),
+    synchronized Document Info + uncompressed UTF-8 XMP metadata, and a 6-point
+    pikepdf PDF/X-4 self-audit on every generated PDF.
+"""
+
+from __future__ import annotations
+
+import calendar
+import ctypes
+from dataclasses import dataclass
+import datetime
+from decimal import Decimal
+import hashlib
+import io
+import logging
+from pathlib import Path
+import queue
+import re
+import struct
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
+import uuid
+from xml.sax.saxutils import escape as xml_escape
+import zlib
+
+import numpy as np
+import pikepdf
+from PIL import Image, ImageOps, ImageTk
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
+import resvg_py
+import tifffile
+
+try:
+    import win32print
+except ImportError:  # pragma: no cover - defensive fallback if pywin32 unavailable
+    win32print = None  # type: ignore[assignment]
+
+# ==============================================================================
+# Configuration Constants
+# ==============================================================================
+
+APP_TITLE = "Photo Calendar"
+APP_USER_MODEL_ID = "PhotoCalendar.DesktopApp.Phase2"
+
+# Phase 2 / Phase 3 reserved constants (not invoked during PDF generation)
+PRINTER_RESOLUTION_DPI = 720
+PRINTER_RESOLUTION_OPTIONS: tuple[str, ...] = ("300 dpi", "360 dpi", "600 dpi", "720 dpi")
+IMAGE_RENDERING_INTENT_OPTIONS: tuple[str, ...] = ("Relative", "Perceptual")
+DEFAULT_IMAGE_RENDERING_INTENT = "Perceptual"
+DEFAULT_BLACK_POINT_COMPENSATION = True
+GHOSTSCRIPT_PATH = Path(r"C:\Program Files\gs\gs10.08.1\bin\gswin64c.exe")
+
+# Country / Region & Layout options exposed in the GUI
+DEFAULT_CALENDAR_LOCATION = "Bavaria, Germany"
+COUNTRY_OPTIONS: tuple[str, ...] = ("Bavaria, Germany",)
+
+DEFAULT_LAYOUT_NAME = "Landscape 420 mm x 280 mm"
+LAYOUT_OPTIONS: tuple[str, ...] = ("Landscape 420 mm x 280 mm",)
+
+MONTH_NAMES: dict[str, list[str]] = {
+    "Bavaria, Germany": [
+        "Januar", "Februar", "März", "April", "Mai", "Juni",
+        "Juli", "August", "September", "Oktober", "November", "Dezember",
+    ],
+    "English": [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ],
+}
+
+# English labels for the 13 GUI thumbnail slots (1..12 = January..December, 13 = Cover)
+SLOT_ENGLISH_LABELS: dict[int, str] = {
+    1: "January",
+    2: "February",
+    3: "March",
+    4: "April",
+    5: "May",
+    6: "June",
+    7: "July",
+    8: "August",
+    9: "September",
+    10: "October",
+    11: "November",
+    12: "December",
+    13: "Cover",
+}
+
+# System Font & ICC Color Profile Paths
+WINDOWS_COLOR_DIR = Path(r"C:\Windows\System32\spool\drivers\color")
+FONT_PATH = Path(r"C:\Windows\Fonts\Calibri.ttf")
+SRGB_PROFILE_PATH = WINDOWS_COLOR_DIR / "sRGB Color Space Profile.icm"
+OUTPUT_PROFILE_PATH = (
+    WINDOWS_COLOR_DIR
+    / "EPSON SC-P800 Series_RC   Premium Satin 260SM_032_2026-12-20_Opt_N.icc"
+)
+
+# Batch requirement toggle
+REQUIRE_ALL_13_SLOTS = False  # [ADJUST IF NEEDED] False requires >= 1 loaded slot; True requires all 13 slots
+
+# Page Geometry (in mm)
+MEDIABOX_WIDTH_MM = 421.0
+MEDIABOX_HEIGHT_MM = 281.0
+TRIM_INSET_MM = 0.0  # [ADJUST IF NEEDED] 0.0 copies MediaBox to TrimBox; set 0.5 for 420x280 mm TrimBox
+
+# Bottom Overlay Bar & Exact-Millimeter Typography (in mm — NO space characters, NO auto-shrinking)
+RECTANGLE_HEIGHT_MM = 20.0
+HORIZONTAL_MARGIN_MM = 10.0     # Minimum left and right safe margin inside the 421.0 mm bar (401.0 mm usable width)
+TEXT_TARGET_HEIGHT_MM = 6.0     # [ADJUST IF NEEDED] Visible uppercase/digit height in mm (or nominal em size if "em_size")
+TEXT_HEIGHT_MODE = "cap_height" # "cap_height" (physical capital/digit height) or "em_size" (nominal font size)
+MONTH_TO_DAYS_GAP_MM = 10.0     # Exact horizontal gap in mm between month name and day "1"
+INTER_DAY_GAP_MM = 2.8          # Exact horizontal gap in mm between consecutive day numbers
+
+# Colors defined as 8-bit sRGB tuples (0..255) -> divide by 255.0 for /ICCBased sRGB floats (do NOT gamma-linearize)
+RECTANGLE_SRGB = (220, 220, 220)  # [ADJUST IF NEEDED] Light grey
+RECTANGLE_OPACITY = 0.50          # 50% opacity (PDF ca = 0.5)
+NORMAL_TEXT_SRGB = (0, 0, 0)      # Tagged sRGB black (must NOT use DeviceGray)
+HOLIDAY_TEXT_SRGB = (195, 32, 20) # Sunday / Bavarian bank holiday red
+
+# Slot extraction rule: month01..month13, month_01..month_13, month-01..month-13 (case-insensitive)
+SLOT_FILENAME_PATTERN = re.compile(r"(?i)(?:^|[^a-z0-9])month[_-]?(0[1-9]|1[0-3])(?!\d)")
+
+JPEG_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg"})
+TIFF_EXTENSIONS: frozenset[str] = frozenset({".tif", ".tiff"})
+SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = JPEG_EXTENSIONS | TIFF_EXTENSIONS
+
+# Embedded Application Icon SVG
+APP_ICON_SVG = """\
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#BAE6FD" />
+    </linearGradient>
+    <clipPath id="photo-clip">
+      <rect x="11" y="30" width="42" height="23" rx="3.5" />
+    </clipPath>
+  </defs>
+
+  <rect x="6" y="12" width="52" height="46" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2" />
+  <path d="M5 20a9 9 0 0 1 9-9h36a9 9 0 0 1 9 9v5H5z" fill="#E5484D" />
+
+  <rect x="17" y="5" width="6" height="13" rx="3" fill="#334155" />
+  <rect x="18.5" y="7" width="1.5" height="6" rx="0.75" fill="#94A3B8" />
+  <rect x="41" y="5" width="6" height="13" rx="3" fill="#334155" />
+  <rect x="42.5" y="7" width="1.5" height="6" rx="0.75" fill="#94A3B8" />
+
+  <g clip-path="url(#photo-clip)">
+    <rect x="11" y="30" width="42" height="23" fill="url(#sky)" />
+    <circle cx="44" cy="36.5" r="3.2" fill="#FDE047" />
+    <path d="M27 53l13-13 13 13z" fill="#0D9488" />
+    <path d="M11 53l13-15 14 15z" fill="#0F766E" />
+  </g>
+</svg>
+"""
+
+# ==============================================================================
+# Internal Unit & PDF Constants
+# ==============================================================================
+
+PT_PER_MM = 72.0 / 25.4
+MM_PER_PT = 25.4 / 72.0
+FONT_INTERNAL_NAME = "CalendarCalibri"
+CREATOR_APPLICATION = "Photo Calendar (Phase 2 GUI)"
+PRODUCER_APPLICATION = f"pikepdf {pikepdf.__version__}"
+
+LOGGER = logging.getLogger("photo_calendar")
+
+
+# ==============================================================================
+# Data Structures
+# ==============================================================================
+
+@dataclass(frozen=True)
+class ICCProfileInfo:
+    """Parsed metadata and raw bytes for an ICC color profile."""
+
+    raw_bytes: bytes
+    color_space_sig: str
+    num_components: int
+    alternate_space: pikepdf.Name
+    description: str
+
+
+@dataclass(frozen=True)
+class ValidatedInputImage:
+    """Validated JPEG or 8/16-bit RGB TIFF image stream ready for lossless PDF XObject embedding."""
+
+    path: Path
+    source_format: str                # "JPEG" or "TIFF"
+    encoded_stream_bytes: bytes       # Raw DCT bytes (JPEG) or zlib-compressed interleaved RGB bytes (TIFF)
+    pdf_filter: pikepdf.Name          # pikepdf.Name.DCTDecode or pikepdf.Name.FlateDecode
+    width_px: int
+    height_px: int
+    bits_per_component: int           # 8 (JPEG / 8-bit TIFF) or 16 (16-bit big-endian TIFF)
+    icc_info: ICCProfileInfo
+    audit_payload_sha256: bytes       # SHA-256 of raw DCT stream (JPEG) or decoded big-endian RGB bytes (TIFF)
+    audit_decoded_byte_len: int | None = None
+
+
+@dataclass(frozen=True)
+class FontSizing:
+    """Resolved ReportLab font size and physical cap height in PDF points."""
+
+    font_name: str
+    font_size_pt: float
+    cap_height_pt: float
+    cap_height_per_1000: float
+
+
+@dataclass(frozen=True)
+class LayoutToken:
+    """Single positioned text token without ASCII space padding."""
+
+    text: str
+    srgb: tuple[int, int, int]
+    width_pt: float
+    gap_after_pt: float
+    is_holiday: bool = False
+
+
+@dataclass(frozen=True)
+class SheetLayout:
+    """Measured horizontal token sequence for a calendar month (1..12) or cover sheet (13)."""
+
+    year: int
+    slot: int
+    display_label: str
+    tokens: tuple[LayoutToken, ...]
+    total_width_pt: float
+
+    @property
+    def total_width_mm(self) -> float:
+        return self.total_width_pt * MM_PER_PT
+
+
+@dataclass(frozen=True)
+class GeneratedSheetResult:
+    """Summary of one generated and self-audited PDF/X-4 calendar sheet."""
+
+    slot: int
+    slot_label: str
+    source_image_path: Path
+    output_pdf_path: Path
+    source_format: str
+    bits_per_component: int
+    width_px: int
+    height_px: int
+    source_icc_description: str
+    row_width_mm: float
+    side_margin_mm: float
+
+
+# ==============================================================================
+# Calendar Year, Slot Filename Parsing, & Bavarian Bank Holiday Helpers
+# ==============================================================================
+
+def determine_target_calendar_year(today: datetime.date | None = None) -> int:
+    """Determine target calendar year: Jan–Jun -> current year; Jul–Dec -> current year + 1."""
+    ref_date = datetime.date.today() if today is None else today
+    if 1 <= ref_date.month <= 6:
+        return ref_date.year
+    return ref_date.year + 1
+
+
+def extract_slot_from_filename(path: Path | str) -> int | None:
+    """Extract slot 1..13 from filename stem matching month01..month13 / month_01 / month-01.
+
+    Returns None if no valid slot token is found or if multiple distinct slot tokens make the
+    filename ambiguous.
+    """
+    stem = Path(path).stem
+    matches = SLOT_FILENAME_PATTERN.findall(stem)
+    if not matches:
+        return None
+    distinct_slots = {int(token) for token in matches}
+    if len(distinct_slots) != 1:
+        return None
+    return next(iter(distinct_slots))
+
+
+def is_sunday_or_bankholiday(d: datetime.date) -> bool:
+    """Return True if d is a Sunday or a Bavarian bank holiday."""
+    if isinstance(d, datetime.datetime):
+        d = d.date()
+
+    # 1. Sundays (also covers Easter Sunday +0 and Whit Sunday +49)
+    if d.weekday() == 6:
+        return True
+
+    # 2. Fixed Bavarian bank holidays
+    if (d.month, d.day) in {
+        (1, 1),    # Neujahr
+        (1, 6),    # Heilige Drei Könige
+        (5, 1),    # Tag der Arbeit
+        (8, 15),   # Mariä Himmelfahrt
+        (10, 3),   # Tag der Deutschen Einheit
+        (11, 1),   # Allerheiligen
+        (12, 25),  # 1. Weihnachtsfeiertag
+        (12, 26),  # 2. Weihnachtsfeiertag
+    }:
+        return True
+
+    # 3. Movable Bavarian bank holidays (earliest: Mar 20, latest: Jun 24)
+    if not (3 <= d.month <= 6):
+        return False
+
+    # Gregorian Easter (Oudin's algorithm, identical to dateutil.easter)
+    y = d.year
+    g = y % 19
+    c = y // 100
+    h = (c - c // 4 - (8 * c + 13) // 25 + 19 * g + 15) % 30
+    i = h - (h // 28) * (1 - (h // 28) * (29 // (h + 1)) * ((21 - g) // 11))
+    j = (y + y // 4 + i + 2 - c + c // 4) % 7
+    p = i - j
+    easter_day = 1 + (p + 27 + (p + 6) // 40) % 31
+    easter_month = 3 + (p + 26) // 30
+    easter = datetime.date(y, easter_month, easter_day)
+
+    # Karfreitag (-2), Ostersonntag (0), Ostermontag (1), Christi Himmelfahrt (39),
+    # Pfingstsonntag (49), Pfingstmontag (50), Fronleichnam (60)
+    return (d - easter).days in {-2, 0, 1, 39, 49, 50, 60}
+
+
+# ==============================================================================
+# Windows Printer Enumeration
+# ==============================================================================
+
+def enumerate_windows_printers() -> tuple[list[str], str | None]:
+    """Enumerate installed local and network Windows printers and detect the default printer."""
+    if win32print is None:
+        return [], None
+
+    printers: list[str] = []
+    seen: set[str] = set()
+    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+
+    try:
+        entries = win32print.EnumPrinters(flags, None, 2)
+        for entry in entries:
+            name = str(entry.get("pPrinterName", "")).strip()
+            if name and name not in seen:
+                printers.append(name)
+                seen.add(name)
+    except Exception as exc:
+        LOGGER.warning("Could not enumerate Windows printers via win32print: %s", exc)
+
+    default_printer: str | None = None
+    try:
+        candidate = str(win32print.GetDefaultPrinter()).strip()
+        if candidate:
+            default_printer = candidate
+    except Exception:
+        default_printer = None
+
+    return printers, default_printer
+
+
+# ==============================================================================
+# ICC Profile Header & Description Inspection
+# ==============================================================================
+
+_ICC_COLOR_SPACE_MAP: dict[bytes, tuple[int, pikepdf.Name]] = {
+    b"RGB ": (3, pikepdf.Name.DeviceRGB),
+    b"CMYK": (4, pikepdf.Name.DeviceCMYK),
+    b"GRAY": (1, pikepdf.Name.DeviceGray),
+}
+
+
+def _extract_icc_desc_string(profile_bytes: bytes) -> str | None:
+    """Extract human-readable description from ICC 'desc' tag (v2 'desc' or v4 'mluc')."""
+    if len(profile_bytes) < 132:
+        return None
+
+    tag_count = struct.unpack(">I", profile_bytes[128:132])[0]
+    table_end = 132 + tag_count * 12
+    if len(profile_bytes) < table_end:
+        return None
+
+    for idx in range(tag_count):
+        entry_off = 132 + idx * 12
+        tag_sig = profile_bytes[entry_off : entry_off + 4]
+        if tag_sig != b"desc":
+            continue
+
+        tag_offset, tag_size = struct.unpack(">II", profile_bytes[entry_off + 4 : entry_off + 12])
+        if tag_size < 8 or tag_offset + tag_size > len(profile_bytes):
+            return None
+
+        tdata = profile_bytes[tag_offset : tag_offset + tag_size]
+        ttype = tdata[0:4]
+
+        if ttype == b"desc" and len(tdata) >= 12:
+            ascii_len = struct.unpack(">I", tdata[8:12])[0]
+            raw_ascii = tdata[12 : min(len(tdata), 12 + ascii_len)]
+            text = raw_ascii.split(b"\x00", 1)[0].decode("latin-1", errors="replace").strip()
+            if text:
+                return text
+
+        elif ttype == b"mluc" and len(tdata) >= 16:
+            num_records, rec_size = struct.unpack(">II", tdata[8:16])
+            if rec_size >= 12 and num_records > 0:
+                fallback_text: str | None = None
+                for rec_idx in range(num_records):
+                    rec_off = 16 + rec_idx * rec_size
+                    if rec_off + 12 > len(tdata):
+                        break
+                    locale = tdata[rec_off : rec_off + 4]
+                    str_len, str_off = struct.unpack(">II", tdata[rec_off + 4 : rec_off + 12])
+                    if str_off + str_len <= len(tdata):
+                        candidate = (
+                            tdata[str_off : str_off + str_len]
+                            .decode("utf-16-be", errors="replace")
+                            .rstrip("\x00")
+                            .strip()
+                        )
+                        if candidate:
+                            if locale == b"enUS":
+                                return candidate
+                            if fallback_text is None:
+                                fallback_text = candidate
+                if fallback_text:
+                    return fallback_text
+
+        elif ttype == b"text":
+            text = tdata[8:].split(b"\x00", 1)[0].decode("latin-1", errors="replace").strip()
+            if text:
+                return text
+
+    return None
+
+
+def inspect_icc_profile(profile_bytes: bytes, fallback_name: str) -> ICCProfileInfo:
+    """Validate an ICC profile's 128-byte header and map its color space dynamically."""
+    if len(profile_bytes) < 128:
+        raise ValueError(
+            f"ICC profile '{fallback_name}' is truncated ({len(profile_bytes)} bytes; expected >= 128 bytes)."
+        )
+
+    if profile_bytes[36:40] != b"acsp":
+        raise ValueError(
+            f"ICC profile '{fallback_name}' is missing required 'acsp' signature at header bytes 36..40 "
+            f"(found {profile_bytes[36:40]!r})."
+        )
+
+    cs_bytes = profile_bytes[16:20]
+    if cs_bytes not in _ICC_COLOR_SPACE_MAP:
+        cs_label = cs_bytes.decode("ascii", errors="replace")
+        raise ValueError(
+            f"Unsupported ICC color space signature '{cs_label}' in '{fallback_name}' "
+            f"(supported: 'RGB ', 'CMYK', 'GRAY')."
+        )
+
+    num_components, alternate_space = _ICC_COLOR_SPACE_MAP[cs_bytes]
+    description = _extract_icc_desc_string(profile_bytes) or fallback_name
+
+    return ICCProfileInfo(
+        raw_bytes=profile_bytes,
+        color_space_sig=cs_bytes.decode("ascii"),
+        num_components=num_components,
+        alternate_space=alternate_space,
+        description=description,
+    )
+
+
+# ==============================================================================
+# Lossless JPEG & 8/16-Bit TIFF Validation and Extraction
+# ==============================================================================
+
+_TIFF_PHOTOMETRIC_LABELS: dict[int, str] = {
+    0: "WhiteIsZero (Grayscale)",
+    1: "BlackIsZero (Grayscale)",
+    2: "RGB",
+    3: "Palette / Indexed",
+    4: "Transparency Mask",
+    5: "Separated (CMYK)",
+    6: "YCbCr",
+    8: "CIELab",
+    9: "ICCLab",
+    10: "ITULab",
+}
+
+
+def _validate_jpeg_image(image_path: Path) -> ValidatedInputImage:
+    """Validate an 8-bit 3-channel RGB JPEG and retain raw DCT bytes without re-encoding."""
+    raw_jpeg_bytes = image_path.read_bytes()
+    try:
+        with Image.open(io.BytesIO(raw_jpeg_bytes)) as img:
+            detected_format = img.format
+            img_w_px, img_h_px = img.size
+            img_mode = img.mode
+            raw_img_icc = img.info.get("icc_profile")
+    except Exception as exc:
+        raise ValueError(f"Could not read JPEG file '{image_path.name}': {exc}") from exc
+
+    if detected_format != "JPEG":
+        raise ValueError(
+            f"File '{image_path.name}' has extension '{image_path.suffix}', "
+            f"but its stream format is {detected_format!r} (expected JPEG)."
+        )
+    if img_w_px <= 0 or img_h_px <= 0:
+        raise ValueError(f"Invalid image dimensions {img_w_px}x{img_h_px} in '{image_path.name}'.")
+    if img_mode != "RGB":
+        raise ValueError(
+            f"Unsupported color mode {img_mode!r} in '{image_path.name}'. "
+            f"Every input image must be a 3-channel RGB photograph."
+        )
+    if not raw_img_icc:
+        raise ValueError(
+            f"Input JPEG '{image_path.name}' does not contain an embedded ICC profile. "
+            f"Untagged photography will not be silently assumed to be sRGB."
+        )
+
+    img_icc = inspect_icc_profile(bytes(raw_img_icc), f"{image_path.stem}_embedded_icc")
+    if img_icc.num_components != 3 or img_icc.color_space_sig != "RGB ":
+        raise ValueError(
+            f"Input JPEG '{image_path.name}' has pixel mode 'RGB', but its embedded ICC profile "
+            f"'{img_icc.description}' is {img_icc.color_space_sig.strip()!r} (/N={img_icc.num_components}) "
+            f"instead of 3-channel 'RGB '."
+        )
+
+    return ValidatedInputImage(
+        path=image_path,
+        source_format="JPEG",
+        encoded_stream_bytes=raw_jpeg_bytes,
+        pdf_filter=pikepdf.Name.DCTDecode,
+        width_px=img_w_px,
+        height_px=img_h_px,
+        bits_per_component=8,
+        icc_info=img_icc,
+        audit_payload_sha256=hashlib.sha256(raw_jpeg_bytes).digest(),
+        audit_decoded_byte_len=None,
+    )
+
+
+def _extract_tiff_icc_bytes(page: tifffile.TiffPage, image_name: str) -> bytes:
+    """Extract raw ICC profile bytes from TIFF tag 34675 (InterColorProfile)."""
+    icc_tag = page.tags.get(34675)
+    if icc_tag is None or icc_tag.value is None:
+        raise ValueError(
+            f"Input TIFF '{image_name}' does not contain an embedded ICC profile "
+            f"(missing TIFF tag 34675 / InterColorProfile). Untagged photography will not be "
+            f"silently assumed to be sRGB."
+        )
+
+    val = icc_tag.value
+    if isinstance(val, bytes):
+        raw_icc = val
+    elif isinstance(val, bytearray):
+        raw_icc = bytes(val)
+    elif isinstance(val, np.ndarray):
+        raw_icc = val.astype(np.uint8, copy=False).tobytes()
+    elif isinstance(val, (list, tuple)):
+        raw_icc = bytes(int(b) & 0xFF for b in val)
+    else:
+        raise ValueError(
+            f"Input TIFF '{image_name}' has unexpected TIFF tag 34675 payload type {type(val).__name__}."
+        )
+
+    if not raw_icc:
+        raise ValueError(
+            f"Input TIFF '{image_name}' has an empty TIFF tag 34675 (InterColorProfile)."
+        )
+    return raw_icc
+
+
+def _validate_tiff_image(image_path: Path) -> ValidatedInputImage:
+    """Validate an 8-bit or 16-bit 3-channel RGB TIFF and pack lossless /FlateDecode stream."""
+    try:
+        with tifffile.TiffFile(image_path) as tf:
+            if not tf.pages:
+                raise ValueError(f"TIFF file '{image_path.name}' contains no image pages.")
+            page = tf.pages[0]
+
+            photometric = int(page.photometric)
+            if photometric != 2:
+                photometric_label = _TIFF_PHOTOMETRIC_LABELS.get(photometric, f"code {photometric}")
+                raise ValueError(
+                    f"Unsupported TIFF photometric color mode '{photometric_label}' in '{image_path.name}'. "
+                    f"Expected 3-channel RGB (PhotometricInterpretation=2)."
+                )
+
+            samples_per_pixel = int(page.samplesperpixel)
+            if samples_per_pixel != 3:
+                extra_hint = " (RGBA / ExtraSamples detected)" if samples_per_pixel == 4 else ""
+                raise ValueError(
+                    f"Unsupported channel count ({samples_per_pixel} samples/pixel{extra_hint}) in "
+                    f"'{image_path.name}'. Expected 3-channel RGB without alpha."
+                )
+
+            raw_bps = page.bitspersample
+            if isinstance(raw_bps, tuple):
+                if len(set(raw_bps)) != 1:
+                    raise ValueError(
+                        f"Mixed BitsPerSample {raw_bps} in '{image_path.name}' is unsupported."
+                    )
+                bits_per_sample = int(raw_bps[0])
+            else:
+                bits_per_sample = int(raw_bps)
+
+            if bits_per_sample not in (8, 16):
+                raise ValueError(
+                    f"Unsupported bit depth ({bits_per_sample}-bit) in '{image_path.name}'. "
+                    f"Only 8-bit and 16-bit RGB TIFF images are supported."
+                )
+
+            raw_sfmt = page.sampleformat
+            sample_fmt = int(raw_sfmt[0]) if isinstance(raw_sfmt, tuple) else int(raw_sfmt)
+            if sample_fmt != 1:
+                raise ValueError(
+                    f"Unsupported TIFF SampleFormat={sample_fmt} in '{image_path.name}' "
+                    f"(expected unsigned integer RGB samples)."
+                )
+
+            raw_icc_bytes = _extract_tiff_icc_bytes(page, image_path.name)
+            img_icc = inspect_icc_profile(raw_icc_bytes, f"{image_path.stem}_embedded_icc")
+            if img_icc.num_components != 3 or img_icc.color_space_sig != "RGB ":
+                raise ValueError(
+                    f"Input TIFF '{image_path.name}' has RGB pixels, but its embedded ICC profile "
+                    f"'{img_icc.description}' is {img_icc.color_space_sig.strip()!r} "
+                    f"(/N={img_icc.num_components}) instead of 3-channel 'RGB '."
+                )
+
+            planar_config = int(page.planarconfig) if page.planarconfig is not None else 1
+            pixels = page.asarray()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Could not decode TIFF file '{image_path.name}': {exc}") from exc
+
+    if planar_config == 2 and pixels.ndim == 3 and pixels.shape[0] == 3:
+        pixels = np.moveaxis(pixels, 0, -1)
+
+    if pixels.ndim != 3 or pixels.shape[2] != 3:
+        raise ValueError(
+            f"Unexpected decoded pixel array shape {pixels.shape} in '{image_path.name}' "
+            f"(expected H x W x 3)."
+        )
+
+    height_px = int(pixels.shape[0])
+    width_px = int(pixels.shape[1])
+    if width_px <= 0 or height_px <= 0:
+        raise ValueError(f"Invalid TIFF dimensions {width_px}x{height_px} in '{image_path.name}'.")
+
+    if bits_per_sample == 8:
+        if pixels.dtype != np.uint8:
+            raise ValueError(
+                f"Expected uint8 pixel array for 8-bit TIFF '{image_path.name}', got {pixels.dtype}."
+            )
+        raw_interleaved_bytes = np.ascontiguousarray(pixels, dtype=np.uint8).tobytes()
+    else:
+        if pixels.dtype.kind != "u" or pixels.dtype.itemsize != 2:
+            raise ValueError(
+                f"Expected uint16 pixel array for 16-bit TIFF '{image_path.name}', got {pixels.dtype}."
+            )
+        # PDF 1.6 requires 16-bit image samples in big-endian (>u2) interleaved RGB order
+        raw_interleaved_bytes = np.ascontiguousarray(pixels, dtype=">u2").tobytes()
+
+    expected_len = width_px * height_px * 3 * (bits_per_sample // 8)
+    if len(raw_interleaved_bytes) != expected_len:
+        raise RuntimeError(
+            f"Internal byte length mismatch for '{image_path.name}': "
+            f"got {len(raw_interleaved_bytes)}, expected {expected_len}."
+        )
+
+    decoded_sha256 = hashlib.sha256(raw_interleaved_bytes).digest()
+    flate_bytes = zlib.compress(raw_interleaved_bytes, level=6)
+
+    return ValidatedInputImage(
+        path=image_path,
+        source_format="TIFF",
+        encoded_stream_bytes=flate_bytes,
+        pdf_filter=pikepdf.Name.FlateDecode,
+        width_px=width_px,
+        height_px=height_px,
+        bits_per_component=bits_per_sample,
+        icc_info=img_icc,
+        audit_payload_sha256=decoded_sha256,
+        audit_decoded_byte_len=expected_len,
+    )
+
+
+def load_and_validate_image(image_path: Path) -> ValidatedInputImage:
+    """Validate an input JPEG or 8/16-bit RGB TIFF image without resampling or color conversion."""
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Input image file does not exist on disk: {image_path}")
+
+    ext = image_path.suffix.lower()
+    if ext in JPEG_EXTENSIONS:
+        return _validate_jpeg_image(image_path)
+    if ext in TIFF_EXTENSIONS:
+        return _validate_tiff_image(image_path)
+    raise ValueError(
+        f"Unsupported image file extension '{image_path.suffix}' for '{image_path.name}'. "
+        f"Supported extensions: .jpg, .jpeg, .tif, .tiff."
+    )
+
+
+def _validate_srgb_tuple(name: str, rgb: tuple[int, int, int]) -> None:
+    if len(rgb) != 3 or not all(isinstance(c, int) and 0 <= c <= 255 for c in rgb):
+        raise ValueError(f"{name} must be a 3-tuple of 8-bit integers in 0..255; got {rgb!r}.")
+
+
+def validate_environment_and_profiles(
+    output_profile_path: Path,
+    location: str,
+    calendar_year: int,
+) -> tuple[ICCProfileInfo, ICCProfileInfo]:
+    """Validate system font, sRGB profile, selected output printer profile, and geometry constants."""
+    if not FONT_PATH.is_file():
+        raise FileNotFoundError(f"Required TrueType font FONT_PATH does not exist: {FONT_PATH}")
+    if not SRGB_PROFILE_PATH.is_file():
+        raise FileNotFoundError(f"Required sRGB ICC profile does not exist: {SRGB_PROFILE_PATH}")
+    if not output_profile_path.is_file():
+        raise FileNotFoundError(
+            f"Selected Printer Colour Profile does not exist on disk: {output_profile_path}"
+        )
+
+    if location not in MONTH_NAMES or len(MONTH_NAMES[location]) != 12:
+        raise ValueError(f"Invalid Country / Region configuration: {location!r}.")
+    if not isinstance(calendar_year, int) or not (1583 <= calendar_year <= 9999):
+        raise ValueError(f"Invalid Gregorian calendar year: {calendar_year!r}.")
+
+    if location != "Bavaria, Germany":
+        LOGGER.warning(
+            "Country / Region is '%s', but bank holiday highlighting currently uses Bavarian rules.",
+            location,
+        )
+
+    if MEDIABOX_WIDTH_MM <= 0 or MEDIABOX_HEIGHT_MM <= 0:
+        raise ValueError(
+            f"MediaBox dimensions must be positive; got {MEDIABOX_WIDTH_MM} x {MEDIABOX_HEIGHT_MM} mm."
+        )
+    if TRIM_INSET_MM < 0 or (2.0 * TRIM_INSET_MM) >= min(MEDIABOX_WIDTH_MM, MEDIABOX_HEIGHT_MM):
+        raise ValueError(
+            f"TRIM_INSET_MM={TRIM_INSET_MM} mm is invalid for MediaBox "
+            f"{MEDIABOX_WIDTH_MM} x {MEDIABOX_HEIGHT_MM} mm."
+        )
+    if RECTANGLE_HEIGHT_MM <= 0 or RECTANGLE_HEIGHT_MM > MEDIABOX_HEIGHT_MM:
+        raise ValueError(
+            f"RECTANGLE_HEIGHT_MM={RECTANGLE_HEIGHT_MM} mm must be within (0, {MEDIABOX_HEIGHT_MM}]."
+        )
+    if HORIZONTAL_MARGIN_MM < 0 or (2.0 * HORIZONTAL_MARGIN_MM) >= MEDIABOX_WIDTH_MM:
+        raise ValueError(
+            f"HORIZONTAL_MARGIN_MM={HORIZONTAL_MARGIN_MM} mm leaves no usable width inside "
+            f"MEDIABOX_WIDTH_MM={MEDIABOX_WIDTH_MM} mm."
+        )
+    if TEXT_TARGET_HEIGHT_MM <= 0:
+        raise ValueError(f"TEXT_TARGET_HEIGHT_MM must be positive; got {TEXT_TARGET_HEIGHT_MM}.")
+    if TEXT_HEIGHT_MODE not in {"cap_height", "em_size"}:
+        raise ValueError(
+            f"TEXT_HEIGHT_MODE must be 'cap_height' or 'em_size'; got {TEXT_HEIGHT_MODE!r}."
+        )
+    if not (0.0 <= RECTANGLE_OPACITY <= 1.0):
+        raise ValueError(f"RECTANGLE_OPACITY must be in [0.0, 1.0]; got {RECTANGLE_OPACITY}.")
+
+    _validate_srgb_tuple("RECTANGLE_SRGB", RECTANGLE_SRGB)
+    _validate_srgb_tuple("NORMAL_TEXT_SRGB", NORMAL_TEXT_SRGB)
+    _validate_srgb_tuple("HOLIDAY_TEXT_SRGB", HOLIDAY_TEXT_SRGB)
+
+    srgb_icc = inspect_icc_profile(SRGB_PROFILE_PATH.read_bytes(), SRGB_PROFILE_PATH.stem)
+    if srgb_icc.num_components != 3:
+        raise ValueError(
+            f"SRGB_PROFILE_PATH must be a 3-channel RGB ICC profile; found /N={srgb_icc.num_components}."
+        )
+    output_icc = inspect_icc_profile(output_profile_path.read_bytes(), output_profile_path.stem)
+    return srgb_icc, output_icc
+
+
+# ==============================================================================
+# Font Registration, Month (01..12) & Cover (13) Layout, & Width Validation
+# ==============================================================================
+
+def register_font_and_compute_sizing() -> FontSizing:
+    """Register FONT_PATH as a subsetted ReportLab TTFont and resolve point sizing."""
+    if FONT_INTERNAL_NAME not in pdfmetrics.getRegisteredFontNames():
+        tt_font = TTFont(FONT_INTERNAL_NAME, str(FONT_PATH))
+        pdfmetrics.registerFont(tt_font)
+    else:
+        tt_font = pdfmetrics.getFont(FONT_INTERNAL_NAME)
+
+    raw_cap_height = getattr(tt_font.face, "capHeight", 0)
+    if raw_cap_height and raw_cap_height > 0:
+        cap_height_per_1000 = float(raw_cap_height)
+    else:
+        raw_ascent = getattr(tt_font.face, "ascent", 0)
+        if not raw_ascent or raw_ascent <= 0:
+            raise ValueError(
+                f"TrueType font '{FONT_PATH}' exposes neither valid capHeight nor ascent metrics."
+            )
+        LOGGER.warning(
+            "Font '%s' lacks a positive capHeight metric; falling back to ascent (%.3f / 1000 em).",
+            FONT_PATH.name,
+            float(raw_ascent),
+        )
+        cap_height_per_1000 = float(raw_ascent)
+
+    target_pt = TEXT_TARGET_HEIGHT_MM * PT_PER_MM
+    if TEXT_HEIGHT_MODE == "cap_height":
+        font_size_pt = target_pt * (1000.0 / cap_height_per_1000)
+        cap_height_pt = target_pt
+    elif TEXT_HEIGHT_MODE == "em_size":
+        font_size_pt = target_pt
+        cap_height_pt = font_size_pt * (cap_height_per_1000 / 1000.0)
+    else:
+        raise ValueError(f"Unsupported TEXT_HEIGHT_MODE={TEXT_HEIGHT_MODE!r}.")
+
+    return FontSizing(
+        font_name=FONT_INTERNAL_NAME,
+        font_size_pt=font_size_pt,
+        cap_height_pt=cap_height_pt,
+        cap_height_per_1000=cap_height_per_1000,
+    )
+
+
+def build_month_layout(
+    year: int,
+    month: int,
+    *,
+    font_name: str = FONT_INTERNAL_NAME,
+    font_size_pt: float | None = None,
+    location: str = DEFAULT_CALENDAR_LOCATION,
+) -> SheetLayout:
+    """Construct an ordered list of exact-coordinate tokens for months 1..12 without space chars."""
+    if not (1 <= month <= 12):
+        raise ValueError(f"Month must be in 1..12; got {month!r}.")
+
+    resolved_font_size_pt = (
+        register_font_and_compute_sizing().font_size_pt if font_size_pt is None else font_size_pt
+    )
+
+    month_name = MONTH_NAMES[location][month - 1]
+    if " " in month_name:
+        raise ValueError(f"Month token {month_name!r} must not contain ASCII space characters.")
+
+    days_in_month = calendar.monthrange(year, month)[1]
+    month_gap_pt = MONTH_TO_DAYS_GAP_MM * PT_PER_MM
+    inter_day_gap_pt = INTER_DAY_GAP_MM * PT_PER_MM
+
+    tokens: list[LayoutToken] = []
+    month_width_pt = float(pdfmetrics.stringWidth(month_name, font_name, resolved_font_size_pt))
+    tokens.append(
+        LayoutToken(
+            text=month_name,
+            srgb=NORMAL_TEXT_SRGB,
+            width_pt=month_width_pt,
+            gap_after_pt=month_gap_pt,
+            is_holiday=False,
+        )
+    )
+
+    for day in range(1, days_in_month + 1):
+        day_date = datetime.date(year, month, day)
+        holiday = is_sunday_or_bankholiday(day_date)
+        day_text = str(day)
+        day_width_pt = float(pdfmetrics.stringWidth(day_text, font_name, resolved_font_size_pt))
+        gap_pt = inter_day_gap_pt if day < days_in_month else 0.0
+        tokens.append(
+            LayoutToken(
+                text=day_text,
+                srgb=HOLIDAY_TEXT_SRGB if holiday else NORMAL_TEXT_SRGB,
+                width_pt=day_width_pt,
+                gap_after_pt=gap_pt,
+                is_holiday=holiday,
+            )
+        )
+
+    total_width_pt = sum(tok.width_pt + tok.gap_after_pt for tok in tokens)
+    return SheetLayout(
+        year=year,
+        slot=month,
+        display_label=month_name,
+        tokens=tuple(tokens),
+        total_width_pt=total_width_pt,
+    )
+
+
+def build_cover_layout(
+    year: int,
+    *,
+    font_name: str = FONT_INTERNAL_NAME,
+    font_size_pt: float | None = None,
+) -> SheetLayout:
+    """Construct the Cover Sheet (slot 13) layout containing only the centered 4-digit year."""
+    resolved_font_size_pt = (
+        register_font_and_compute_sizing().font_size_pt if font_size_pt is None else font_size_pt
+    )
+    year_text = str(year)
+    if " " in year_text:
+        raise ValueError(f"Cover year token {year_text!r} must not contain spaces.")
+
+    year_width_pt = float(pdfmetrics.stringWidth(year_text, font_name, resolved_font_size_pt))
+    token = LayoutToken(
+        text=year_text,
+        srgb=NORMAL_TEXT_SRGB,
+        width_pt=year_width_pt,
+        gap_after_pt=0.0,
+        is_holiday=False,
+    )
+    return SheetLayout(
+        year=year,
+        slot=13,
+        display_label=f"Cover {year_text}",
+        tokens=(token,),
+        total_width_pt=year_width_pt,
+    )
+
+
+def build_and_validate_sheet_layout(
+    *,
+    year: int,
+    slot: int,
+    location: str,
+    font_sizing: FontSizing,
+    usable_width_pt: float,
+) -> SheetLayout:
+    """Build layout for slot 1..13 and enforce strict width validation (no auto-shrinking)."""
+    if slot == 13:
+        layout = build_cover_layout(
+            year,
+            font_name=font_sizing.font_name,
+            font_size_pt=font_sizing.font_size_pt,
+        )
+    elif 1 <= slot <= 12:
+        layout = build_month_layout(
+            year,
+            slot,
+            font_name=font_sizing.font_name,
+            font_size_pt=font_sizing.font_size_pt,
+            location=location,
+        )
+    else:
+        raise ValueError(f"Slot must be in 1..13; got {slot!r}.")
+
+    if layout.total_width_pt > usable_width_pt:
+        usable_width_mm = usable_width_pt * MM_PER_PT
+        overflow_mm = (layout.total_width_pt - usable_width_pt) * MM_PER_PT
+        raise ValueError(
+            f"Calendar line overflow for {layout.display_label} ({year}): "
+            f"measured row width is {layout.total_width_mm:.2f} mm, exceeding "
+            f"usable_width_mm limit of {usable_width_mm:.2f} mm by {overflow_mm:.2f} mm "
+            f"(auto-shrinking is disabled). Adjust one or more of: "
+            f"TEXT_TARGET_HEIGHT_MM ({TEXT_TARGET_HEIGHT_MM}), "
+            f"MONTH_TO_DAYS_GAP_MM ({MONTH_TO_DAYS_GAP_MM}), "
+            f"INTER_DAY_GAP_MM ({INTER_DAY_GAP_MM}), or "
+            f"HORIZONTAL_MARGIN_MM ({HORIZONTAL_MARGIN_MM})."
+        )
+
+    return layout
+
+
+# ==============================================================================
+# Base Vector & Typography Construction via ReportLab (In-Memory)
+# ==============================================================================
+
+def build_reportlab_overlay_pdf(
+    page_w_pt: float,
+    page_h_pt: float,
+    rect_h_pt: float,
+    font_sizing: FontSizing,
+    layout: SheetLayout,
+) -> bytes:
+    """Build in-memory PDF with subsetted TrueType typography and bottom overlay bar."""
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=(page_w_pt, page_h_pt), pageCompression=0)
+
+    # Layer 2: Semi-transparent bottom bar isolated via saveState/restoreState (q ... Q)
+    c.saveState()
+    c.setFillColorRGB(*(channel / 255.0 for channel in RECTANGLE_SRGB))
+    c.setFillAlpha(RECTANGLE_OPACITY)
+    c.rect(0.0, 0.0, page_w_pt, rect_h_pt, stroke=0, fill=1)
+    c.restoreState()
+
+    # Layer 3: Opaque exact-coordinate token typography (no space characters)
+    c.saveState()
+    c.setFillAlpha(1.0)
+    c.setFont(font_sizing.font_name, font_sizing.font_size_pt)
+
+    x_cursor_pt = (page_w_pt - layout.total_width_pt) / 2.0
+    y_baseline_pt = (rect_h_pt - font_sizing.cap_height_pt) / 2.0
+
+    for token in layout.tokens:
+        # Force explicit rg emission even for (0, 0, 0) so ReportLab never falls back to default DeviceGray
+        r_f, g_f, b_f = (channel / 255.0 for channel in token.srgb)
+        c._code.append(f"{r_f:.8f} {g_f:.8f} {b_f:.8f} rg")
+        c.drawString(x_cursor_pt, y_baseline_pt, token.text)
+        x_cursor_pt += token.width_pt + token.gap_after_pt
+
+    c.restoreState()
+    c.showPage()
+    c.save()
+    return buffer.getvalue()
+
+
+# ==============================================================================
+# Strict ICC Color Management & PDF/X-4 Finalization (pikepdf)
+# ==============================================================================
+
+def _dec(value: float) -> Decimal:
+    """Convert float to clean fixed-precision Decimal for PDF dictionaries and operators."""
+    return Decimal(f"{value:.6f}")
+
+
+def _make_icc_stream(pdf: pikepdf.Pdf, icc_info: ICCProfileInfo) -> pikepdf.Stream:
+    """Embed an ICC profile stream with header-derived /N and /Alternate."""
+    stream = pikepdf.Stream(pdf, icc_info.raw_bytes)
+    stream[pikepdf.Name.N] = icc_info.num_components
+    stream[pikepdf.Name.Alternate] = icc_info.alternate_space
+    return stream
+
+
+def _font_has_embedded_stream(font_obj: pikepdf.Object) -> bool:
+    """Return True if a PDF Font dictionary embeds FontFile, FontFile2, or FontFile3."""
+    embedded_keys = ("/FontFile", "/FontFile2", "/FontFile3")
+
+    if "/FontDescriptor" in font_obj:
+        descriptor = font_obj["/FontDescriptor"]
+        if any(k in descriptor for k in embedded_keys):
+            return True
+
+    if "/DescendantFonts" in font_obj:
+        for descendant in font_obj["/DescendantFonts"]:
+            if "/FontDescriptor" in descendant:
+                descriptor = descendant["/FontDescriptor"]
+                if any(k in descriptor for k in embedded_keys):
+                    return True
+
+    return False
+
+
+def _clean_unembedded_fonts_in_resources(resources: pikepdf.Dictionary) -> set[str]:
+    """Remove unused unembedded fonts (e.g. ReportLab /F1 Helvetica) from Resources."""
+    removed: set[str] = set()
+    if "/Font" in resources:
+        fonts_dict = resources["/Font"]
+        for font_key in list(fonts_dict.keys()):
+            if not _font_has_embedded_stream(fonts_dict[font_key]):
+                del fonts_dict[font_key]
+                removed.add(str(font_key))
+
+    if "/XObject" in resources:
+        for xobj_key in list(resources["/XObject"].keys()):
+            xobj = resources["/XObject"][xobj_key]
+            if xobj.get("/Subtype") == pikepdf.Name.Form and "/Resources" in xobj:
+                _clean_unembedded_fonts_in_resources(xobj["/Resources"])
+
+    return removed
+
+
+def _rewrite_overlay_instructions(
+    raw_instructions: list[pikepdf.ContentStreamInstruction],
+    removed_fonts: set[str],
+) -> list[pikepdf.ContentStreamInstruction]:
+    """Eliminate unused unembedded font calls and rewrite all device colors to /CS_sRGB."""
+    op_ri = pikepdf.Operator("ri")
+    op_cs_fill = pikepdf.Operator("cs")
+    op_cs_stroke = pikepdf.Operator("CS")
+    op_sc_fill = pikepdf.Operator("sc")
+    op_sc_stroke = pikepdf.Operator("SC")
+    op_tf = pikepdf.Operator("Tf")
+    op_bt = pikepdf.Operator("BT")
+    op_et = pikepdf.Operator("ET")
+
+    text_showing_ops = {
+        pikepdf.Operator("Tj"),
+        pikepdf.Operator("TJ"),
+        pikepdf.Operator("'"),
+        pikepdf.Operator('"'),
+    }
+
+    # Pass 1: Strip Tf references to removed unembedded fonts (verify they never show glyphs)
+    cleaned_pass1: list[pikepdf.ContentStreamInstruction] = []
+    active_font: str | None = None
+    for instruction in raw_instructions:
+        operands, operator = instruction
+        if operator == op_tf and len(operands) >= 1:
+            font_name = str(operands[0])
+            active_font = font_name
+            if font_name in removed_fonts:
+                continue
+        elif operator in text_showing_ops and active_font in removed_fonts:
+            raise RuntimeError(
+                f"Unembedded font {active_font} was actively used to draw text in content stream."
+            )
+        cleaned_pass1.append((list(operands), operator))
+
+    # Pass 2: Drop dead ReportLab preamble BT ... ET blocks that contain zero text-showing ops
+    cleaned_pass2: list[pikepdf.ContentStreamInstruction] = []
+    idx = 0
+    while idx < len(cleaned_pass1):
+        operands, operator = cleaned_pass1[idx]
+        if operator == op_bt:
+            block: list[pikepdf.ContentStreamInstruction] = [(operands, operator)]
+            has_text_show = False
+            has_valid_tf = False
+            idx += 1
+            while idx < len(cleaned_pass1):
+                b_operands, b_operator = cleaned_pass1[idx]
+                block.append((b_operands, b_operator))
+                if b_operator in text_showing_ops:
+                    has_text_show = True
+                if b_operator == op_tf:
+                    has_valid_tf = True
+                idx += 1
+                if b_operator == op_et:
+                    break
+            if has_text_show or has_valid_tf:
+                cleaned_pass2.extend(block)
+        else:
+            cleaned_pass2.append((operands, operator))
+            idx += 1
+
+    # Pass 3: Explicitly initialize /CS_sRGB + /RelativeColorimetric and rewrite all device color ops
+    rewritten: list[pikepdf.ContentStreamInstruction] = [
+        ([pikepdf.Name.RelativeColorimetric], op_ri),
+        ([pikepdf.Name.CS_sRGB], op_cs_fill),
+        ([Decimal(0), Decimal(0), Decimal(0)], op_sc_fill),
+        ([pikepdf.Name.CS_sRGB], op_cs_stroke),
+        ([Decimal(0), Decimal(0), Decimal(0)], op_sc_stroke),
+    ]
+
+    op_rg_fill = pikepdf.Operator("rg")
+    op_rg_stroke = pikepdf.Operator("RG")
+    op_g_fill = pikepdf.Operator("g")
+    op_g_stroke = pikepdf.Operator("G")
+    op_k_fill = pikepdf.Operator("k")
+    op_k_stroke = pikepdf.Operator("K")
+
+    for operands, operator in cleaned_pass2:
+        if operator == op_rg_fill:
+            r, g, b = operands
+            rewritten.append(([pikepdf.Name.RelativeColorimetric], op_ri))
+            rewritten.append(([pikepdf.Name.CS_sRGB], op_cs_fill))
+            rewritten.append(([r, g, b], op_sc_fill))
+        elif operator == op_rg_stroke:
+            r, g, b = operands
+            rewritten.append(([pikepdf.Name.RelativeColorimetric], op_ri))
+            rewritten.append(([pikepdf.Name.CS_sRGB], op_cs_stroke))
+            rewritten.append(([r, g, b], op_sc_stroke))
+        elif operator == op_g_fill:
+            (gray,) = operands
+            rewritten.append(([pikepdf.Name.RelativeColorimetric], op_ri))
+            rewritten.append(([pikepdf.Name.CS_sRGB], op_cs_fill))
+            rewritten.append(([gray, gray, gray], op_sc_fill))
+        elif operator == op_g_stroke:
+            (gray,) = operands
+            rewritten.append(([pikepdf.Name.RelativeColorimetric], op_ri))
+            rewritten.append(([pikepdf.Name.CS_sRGB], op_cs_stroke))
+            rewritten.append(([gray, gray, gray], op_sc_stroke))
+        elif operator in (op_k_fill, op_k_stroke):
+            raise RuntimeError(f"Unexpected DeviceCMYK operator {operator} in ReportLab overlay stream.")
+        else:
+            rewritten.append((operands, operator))
+
+    return rewritten
+
+
+def _format_timestamps(now: datetime.datetime) -> tuple[str, str]:
+    """Return synchronized (PDF D:... timestamp, XMP ISO-8601 timestamp) strings."""
+    utc_offset = now.utcoffset() or datetime.timedelta(0)
+    total_seconds = int(utc_offset.total_seconds())
+    sign = "+" if total_seconds >= 0 else "-"
+    abs_minutes = abs(total_seconds) // 60
+    off_hh, off_mm = divmod(abs_minutes, 60)
+
+    base_pdf = now.strftime("%Y%m%d%H%M%S")
+    pdf_date = f"D:{base_pdf}{sign}{off_hh:02d}'{off_mm:02d}'"
+
+    base_xmp = now.strftime("%Y-%m-%dT%H:%M:%S")
+    xmp_date = f"{base_xmp}{sign}{off_hh:02d}:{off_mm:02d}"
+    return pdf_date, xmp_date
+
+
+def _build_pdfx4_xmp_packet(
+    *,
+    title: str,
+    creator: str,
+    producer: str,
+    xmp_timestamp: str,
+    doc_uuid: str,
+    instance_uuid: str,
+) -> bytes:
+    """Build an uncompressed UTF-8 XMP metadata packet compliant with ISO 15930-7 (PDF/X-4)."""
+    esc_title = xml_escape(title)
+    esc_creator = xml_escape(creator)
+    esc_producer = xml_escape(producer)
+    esc_ts = xml_escape(xmp_timestamp)
+
+    padding = (" " * 80 + "\n") * 8
+    xml = (
+        f'<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+        f'<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+        f'  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        f'    <rdf:Description rdf:about=""\n'
+        f'        xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
+        f'        xmlns:xmp="http://ns.adobe.com/xap/1.0/"\n'
+        f'        xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"\n'
+        f'        xmlns:pdf="http://ns.adobe.com/pdf/1.3/"\n'
+        f'        xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/">\n'
+        f"      <dc:title>\n"
+        f"        <rdf:Alt>\n"
+        f'          <rdf:li xml:lang="x-default">{esc_title}</rdf:li>\n'
+        f"        </rdf:Alt>\n"
+        f"      </dc:title>\n"
+        f"      <xmp:CreatorTool>{esc_creator}</xmp:CreatorTool>\n"
+        f"      <xmp:CreateDate>{esc_ts}</xmp:CreateDate>\n"
+        f"      <xmp:ModifyDate>{esc_ts}</xmp:ModifyDate>\n"
+        f"      <xmp:MetadataDate>{esc_ts}</xmp:MetadataDate>\n"
+        f"      <xmpMM:DocumentID>uuid:{doc_uuid}</xmpMM:DocumentID>\n"
+        f"      <xmpMM:InstanceID>uuid:{instance_uuid}</xmpMM:InstanceID>\n"
+        f"      <xmpMM:RenditionClass>default</xmpMM:RenditionClass>\n"
+        f"      <pdf:Producer>{esc_producer}</pdf:Producer>\n"
+        f"      <pdf:Trapped>False</pdf:Trapped>\n"
+        f"      <pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion>\n"
+        f"    </rdf:Description>\n"
+        f"  </rdf:RDF>\n"
+        f"</x:xmpmeta>\n"
+        f"{padding}"
+        f'<?xpacket end="w"?>'
+    )
+    return xml.encode("utf-8")
+
+
+def assemble_pdfx4_document(
+    *,
+    overlay_pdf_bytes: bytes,
+    input_image: ValidatedInputImage,
+    srgb_icc: ICCProfileInfo,
+    output_icc: ICCProfileInfo,
+    page_w_pt: float,
+    page_h_pt: float,
+    trim_inset_pt: float,
+    document_title: str,
+    seed_tag: str,
+) -> bytes:
+    """Assemble a strictly compliant PDF/X-4:2010 sheet in memory and return its PDF bytes."""
+    with pikepdf.open(io.BytesIO(overlay_pdf_bytes)) as pdf:
+        if len(pdf.pages) != 1:
+            raise RuntimeError(f"Expected single-page overlay PDF; got {len(pdf.pages)} pages.")
+
+        page = pdf.pages[0]
+
+        # 1. Page Boxes: MediaBox and TrimBox, strictly NO ArtBox (ISO 15930-7 Clause 6.2.3)
+        media_box = pikepdf.Array([Decimal(0), Decimal(0), _dec(page_w_pt), _dec(page_h_pt)])
+        page[pikepdf.Name.MediaBox] = media_box
+        if trim_inset_pt == 0.0:
+            page[pikepdf.Name.TrimBox] = pikepdf.Array(media_box)
+        else:
+            page[pikepdf.Name.TrimBox] = pikepdf.Array([
+                _dec(trim_inset_pt),
+                _dec(trim_inset_pt),
+                _dec(page_w_pt - trim_inset_pt),
+                _dec(page_h_pt - trim_inset_pt),
+            ])
+
+        for forbidden_or_extra_key in (
+            "/ArtBox", "/CropBox", "/BleedBox", "/Trans", "/AA", "/PresSteps", "/Annots"
+        ):
+            if forbidden_or_extra_key in page:
+                del page[forbidden_or_extra_key]
+
+        # 2. Embed ICC profile streams dynamically from 128-byte headers
+        img_icc_stream = _make_icc_stream(pdf, input_image.icc_info)
+        srgb_icc_stream = _make_icc_stream(pdf, srgb_icc)
+        output_icc_stream = _make_icc_stream(pdf, output_icc)
+
+        srgb_cs_array = pdf.make_indirect(pikepdf.Array([pikepdf.Name.ICCBased, srgb_icc_stream]))
+        img_cs_array = pdf.make_indirect(pikepdf.Array([pikepdf.Name.ICCBased, img_icc_stream]))
+
+        # 3. Lossless Image XObject (/DCTDecode JPEG or /FlateDecode 8/16-bit RGB TIFF)
+        img_xobj = pikepdf.Stream(pdf, b"")
+        img_xobj.write(input_image.encoded_stream_bytes, filter=input_image.pdf_filter)
+        img_xobj[pikepdf.Name.Type] = pikepdf.Name.XObject
+        img_xobj[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        img_xobj[pikepdf.Name.Width] = input_image.width_px
+        img_xobj[pikepdf.Name.Height] = input_image.height_px
+        img_xobj[pikepdf.Name.BitsPerComponent] = input_image.bits_per_component
+        img_xobj[pikepdf.Name.ColorSpace] = img_cs_array
+        img_xobj[pikepdf.Name.Intent] = pikepdf.Name.Perceptual
+
+        # 4. Page Resources: ColorSpace, XObject, ExtGState, and Font Hygiene
+        resources = page.get("/Resources", pikepdf.Dictionary())
+        page[pikepdf.Name.Resources] = resources
+
+        cs_dict = resources.get("/ColorSpace", pikepdf.Dictionary())
+        cs_dict[pikepdf.Name.CS_sRGB] = srgb_cs_array
+        resources[pikepdf.Name.ColorSpace] = cs_dict
+
+        xobj_dict = resources.get("/XObject", pikepdf.Dictionary())
+        xobj_dict[pikepdf.Name.Im0] = img_xobj
+        resources[pikepdf.Name.XObject] = xobj_dict
+
+        ext_gstate = resources.get("/ExtGState", pikepdf.Dictionary())
+        for gs_key in list(ext_gstate.keys()):
+            gs_obj = ext_gstate[gs_key]
+            gs_obj[pikepdf.Name.Type] = pikepdf.Name.ExtGState
+            if "/ca" in gs_obj and "/CA" not in gs_obj:
+                gs_obj[pikepdf.Name.CA] = gs_obj["/ca"]
+            if "/CA" in gs_obj and "/ca" not in gs_obj:
+                gs_obj[pikepdf.Name.ca] = gs_obj["/CA"]
+            gs_obj[pikepdf.Name.BM] = pikepdf.Name.Normal
+            gs_obj[pikepdf.Name.AIS] = False
+        resources[pikepdf.Name.ExtGState] = ext_gstate
+
+        removed_fonts = _clean_unembedded_fonts_in_resources(resources)
+        if not resources.get("/Font") or len(resources["/Font"]) == 0:
+            raise RuntimeError("No embedded fonts remain in Page /Resources /Font after cleanup.")
+
+        # 5. Center-cropped ("Cover") Image placement + rewritten /CS_sRGB overlay content stream
+        scale = max(page_w_pt / input_image.width_px, page_h_pt / input_image.height_px)
+        draw_w = input_image.width_px * scale
+        draw_h = input_image.height_px * scale
+        x_off = (page_w_pt - draw_w) / 2.0
+        y_off = (page_h_pt - draw_h) / 2.0
+
+        image_instructions: list[pikepdf.ContentStreamInstruction] = [
+            ([], pikepdf.Operator("q")),
+            ([Decimal(0), Decimal(0), _dec(page_w_pt), _dec(page_h_pt)], pikepdf.Operator("re")),
+            ([], pikepdf.Operator("W")),
+            ([], pikepdf.Operator("n")),
+            ([pikepdf.Name.Perceptual], pikepdf.Operator("ri")),
+            (
+                [_dec(draw_w), Decimal(0), Decimal(0), _dec(draw_h), _dec(x_off), _dec(y_off)],
+                pikepdf.Operator("cm"),
+            ),
+            ([pikepdf.Name.Im0], pikepdf.Operator("Do")),
+            ([], pikepdf.Operator("Q")),
+        ]
+
+        raw_overlay_ops = list(pikepdf.parse_content_stream(page))
+        rewritten_overlay_ops = _rewrite_overlay_instructions(raw_overlay_ops, removed_fonts)
+
+        final_ops: list[pikepdf.ContentStreamInstruction] = (
+            image_instructions
+            + [([], pikepdf.Operator("q"))]
+            + rewritten_overlay_ops
+            + [([], pikepdf.Operator("Q"))]
+        )
+        page[pikepdf.Name.Contents] = pdf.make_stream(pikepdf.unparse_content_stream(final_ops))
+
+        # 6. Page Transparency Blending Group (ISO 15930-7 Clause 6.2.9)
+        page[pikepdf.Name.Group] = pikepdf.Dictionary(
+            Type=pikepdf.Name.Group,
+            S=pikepdf.Name.Transparency,
+            CS=srgb_cs_array,
+            I=True,
+        )
+
+        # 7. OutputIntents on Document /Catalog (ISO 15930-7 Clause 6.2.2)
+        output_intent = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.OutputIntent,
+                S=pikepdf.Name.GTS_PDFX,
+                OutputConditionIdentifier=pikepdf.String(output_icc.description),
+                OutputCondition=pikepdf.String(output_icc.description),
+                RegistryName=pikepdf.String(""),
+                Info=pikepdf.String(output_icc.description),
+                DestOutputProfile=output_icc_stream,
+            )
+        )
+        pdf.Root[pikepdf.Name.OutputIntents] = pikepdf.Array([output_intent])
+
+        # 8. Synchronized Document Info & Uncompressed XMP Metadata Packet (ISO 15930-7 Clause 6.7)
+        now_local = datetime.datetime.now().astimezone()
+        pdf_date, xmp_date = _format_timestamps(now_local)
+
+        seed = f"{input_image.path}|{seed_tag}"
+        doc_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
+        instance_uuid = str(uuid.uuid4())
+
+        for existing_key in list(pdf.docinfo.keys()):
+            del pdf.docinfo[existing_key]
+
+        pdf.docinfo[pikepdf.Name.Title] = pikepdf.String(document_title)
+        pdf.docinfo[pikepdf.Name.Creator] = pikepdf.String(CREATOR_APPLICATION)
+        pdf.docinfo[pikepdf.Name.Producer] = pikepdf.String(PRODUCER_APPLICATION)
+        pdf.docinfo[pikepdf.Name.CreationDate] = pikepdf.String(pdf_date)
+        pdf.docinfo[pikepdf.Name.ModDate] = pikepdf.String(pdf_date)
+        pdf.docinfo[pikepdf.Name.Trapped] = pikepdf.Name("/False")
+
+        xmp_bytes = _build_pdfx4_xmp_packet(
+            title=document_title,
+            creator=CREATOR_APPLICATION,
+            producer=PRODUCER_APPLICATION,
+            xmp_timestamp=xmp_date,
+            doc_uuid=doc_uuid,
+            instance_uuid=instance_uuid,
+        )
+        metadata_stream = pikepdf.Stream(pdf, b"")
+        metadata_stream.write(xmp_bytes)
+        metadata_stream[pikepdf.Name.Type] = pikepdf.Name.Metadata
+        metadata_stream[pikepdf.Name.Subtype] = pikepdf.Name.XML
+        pdf.Root[pikepdf.Name.Metadata] = metadata_stream
+
+        # 9. Deterministic 16-byte two-element trailer /ID & PDF 1.6 save
+        id_digest = hashlib.md5(
+            (seed + "|" + pdf_date).encode("utf-8") + input_image.audit_payload_sha256
+        ).digest()
+        inst_digest = hashlib.md5(instance_uuid.encode("utf-8") + id_digest).digest()
+        pdf.trailer[pikepdf.Name.ID] = pikepdf.Array([
+            pikepdf.String(id_digest),
+            pikepdf.String(inst_digest),
+        ])
+
+        out_buffer = io.BytesIO()
+        pdf.save(
+            out_buffer,
+            force_version="1.6",
+            fix_metadata_version=False,
+        )
+        return out_buffer.getvalue()
+
+
+# ==============================================================================
+# 6-Point Built-In PDF/X-4 Self-Audit
+# ==============================================================================
+
+def self_audit_pdfx4(
+    pdf_source: Path | bytes | io.BytesIO,
+    expected_image: ValidatedInputImage,
+) -> None:
+    """Open pdf_source (in-memory bytes/BytesIO or Path) with pikepdf and assert PDF/X-4 compliance."""
+    stream_or_path: Path | io.BytesIO = (
+        io.BytesIO(pdf_source) if isinstance(pdf_source, bytes) else pdf_source
+    )
+    with pikepdf.open(stream_or_path) as pdf:
+        # 1. PDF version 1.6, unencrypted, and two-element trailer /ID
+        assert pdf.pdf_version == "1.6", f"Expected PDF version 1.6, found {pdf.pdf_version!r}."
+        assert not pdf.is_encrypted, "PDF/X-4 prohibits encryption."
+        trailer_id = pdf.trailer.get("/ID")
+        assert trailer_id is not None and len(trailer_id) == 2, "Trailer /ID must be a 2-element array."
+
+        assert len(pdf.pages) == 1, f"Expected 1 page, found {len(pdf.pages)}."
+        page = pdf.pages[0]
+
+        # 2. Page boxes and Transparency Blending /Group
+        assert "/MediaBox" in page, "Page is missing /MediaBox."
+        assert "/TrimBox" in page, "Page is missing /TrimBox."
+        assert "/ArtBox" not in page, "PDF/X-4 forbids having both /TrimBox and /ArtBox."
+        for forbidden_page_key in ("/Trans", "/AA", "/PresSteps"):
+            assert forbidden_page_key not in page, (
+                f"PDF/X-4 forbids presentation/action key {forbidden_page_key}."
+            )
+
+        group = page.get("/Group")
+        assert group is not None, "Page is missing /Group transparency dictionary."
+        assert group.get("/S") == pikepdf.Name.Transparency, "Page /Group /S must be /Transparency."
+        group_cs = group.get("/CS")
+        assert (
+            group_cs is not None
+            and len(group_cs) == 2
+            and group_cs[0] == pikepdf.Name.ICCBased
+        ), "Page /Group /CS must be an [/ICCBased <stream>] color space."
+
+        # 3. Every font in /Resources /Font is embedded
+        resources = page.get("/Resources")
+        assert resources is not None and "/Font" in resources, "Page /Resources /Font is missing."
+        fonts = resources["/Font"]
+        assert len(fonts) >= 1, "Page /Resources /Font must contain at least one embedded font."
+        for font_name, font_obj in fonts.items():
+            assert _font_has_embedded_stream(font_obj), (
+                f"Font {font_name} ({font_obj.get('/BaseFont')}) is not embedded!"
+            )
+
+        # 4. Image XObject has /ICCBased /ColorSpace, /Intent /Perceptual, and bit-exact lossless payload
+        assert "/XObject" in resources and "/Im0" in resources["/XObject"], "Image XObject /Im0 missing."
+        im0 = resources["/XObject"]["/Im0"]
+        im0_cs = im0.get("/ColorSpace")
+        assert (
+            im0_cs is not None and len(im0_cs) == 2 and im0_cs[0] == pikepdf.Name.ICCBased
+        ), "Image XObject /ColorSpace must be [/ICCBased <stream>]."
+        assert im0.get("/Intent") == pikepdf.Name.Perceptual, "Image XObject /Intent must be /Perceptual."
+        assert im0.get("/Filter") == expected_image.pdf_filter, (
+            f"Expected Image XObject /Filter {expected_image.pdf_filter}, got {im0.get('/Filter')}."
+        )
+        assert int(im0.get("/BitsPerComponent")) == expected_image.bits_per_component, (
+            f"Expected /BitsPerComponent {expected_image.bits_per_component}, "
+            f"got {im0.get('/BitsPerComponent')}."
+        )
+        assert int(im0.get("/Width")) == expected_image.width_px, "Image XObject /Width mismatch."
+        assert int(im0.get("/Height")) == expected_image.height_px, "Image XObject /Height mismatch."
+
+        if expected_image.source_format == "JPEG":
+            raw_stream = im0.read_raw_bytes()
+            assert hashlib.sha256(raw_stream).digest() == expected_image.audit_payload_sha256, (
+                "Image XObject raw JPEG stream bytes were altered!"
+            )
+        else:
+            decoded_pixels = im0.read_bytes()
+            assert len(decoded_pixels) == expected_image.audit_decoded_byte_len, (
+                "Decoded TIFF /FlateDecode byte length mismatch!"
+            )
+            assert hashlib.sha256(decoded_pixels).digest() == expected_image.audit_payload_sha256, (
+                "Decoded TIFF RGB pixel bytes were altered!"
+            )
+
+        # 5. Content stream audit: zero bare device color ops AND verified active ICC color state
+        forbidden_device_ops = {
+            pikepdf.Operator("rg"),
+            pikepdf.Operator("RG"),
+            pikepdf.Operator("g"),
+            pikepdf.Operator("G"),
+            pikepdf.Operator("k"),
+            pikepdf.Operator("K"),
+        }
+        state_stack: list[tuple[str | None, str | None]] = []
+        active_fill_cs: str | None = None
+        active_ri: str | None = None
+
+        fill_or_text_ops = {
+            pikepdf.Operator("f"),
+            pikepdf.Operator("F"),
+            pikepdf.Operator("f*"),
+            pikepdf.Operator("Tj"),
+            pikepdf.Operator("TJ"),
+            pikepdf.Operator("'"),
+            pikepdf.Operator('"'),
+        }
+
+        for operands, operator in pikepdf.parse_content_stream(page):
+            assert operator not in forbidden_device_ops, (
+                f"Forbidden bare device color operator {operator} found in page content stream!"
+            )
+            if operator == pikepdf.Operator("q"):
+                state_stack.append((active_fill_cs, active_ri))
+            elif operator == pikepdf.Operator("Q"):
+                assert state_stack, "Unbalanced Q operator in content stream."
+                active_fill_cs, active_ri = state_stack.pop()
+            elif operator == pikepdf.Operator("cs") and operands:
+                active_fill_cs = str(operands[0])
+            elif operator == pikepdf.Operator("ri") and operands:
+                active_ri = str(operands[0])
+            elif operator == pikepdf.Operator("Do") and operands and str(operands[0]) == "/Im0":
+                assert active_ri == "/Perceptual", (
+                    f"Image /Im0 Do painted with rendering intent {active_ri!r} instead of /Perceptual."
+                )
+            elif operator in fill_or_text_ops:
+                assert active_fill_cs == "/CS_sRGB", (
+                    f"Operator {operator} painted with fill color space {active_fill_cs!r} instead of /CS_sRGB."
+                )
+                assert active_ri == "/RelativeColorimetric", (
+                    f"Operator {operator} painted with rendering intent {active_ri!r} "
+                    f"instead of /RelativeColorimetric."
+                )
+
+        assert not state_stack, "Unbalanced q/Q graphics state stack in content stream."
+
+        # 6. Catalog /OutputIntents (/S /GTS_PDFX), /Info /Trapped /False, and uncompressed XMP /Metadata
+        assert (
+            pdf.docinfo.get("/Trapped") == pikepdf.Name("/False")
+            and str(pdf.docinfo.get("/Trapped")) == "/False"
+        ), f"/Info /Trapped must be Name /False; found {pdf.docinfo.get('/Trapped')!r}."
+
+        output_intents = pdf.Root.get("/OutputIntents")
+        assert output_intents is not None and len(output_intents) >= 1, "/Catalog /OutputIntents missing."
+        oi = output_intents[0]
+        assert oi.get("/S") == pikepdf.Name.GTS_PDFX, "/OutputIntent /S must be /GTS_PDFX."
+        dest_profile = oi.get("/DestOutputProfile")
+        assert dest_profile is not None and "/N" in dest_profile, "/DestOutputProfile stream missing /N."
+
+        metadata = pdf.Root.get("/Metadata")
+        assert metadata is not None, "/Catalog /Metadata XMP stream missing."
+        assert metadata.get("/Type") == pikepdf.Name.Metadata, "/Metadata /Type must be /Metadata."
+        assert metadata.get("/Subtype") == pikepdf.Name.XML, "/Metadata /Subtype must be /XML."
+        assert "/Filter" not in metadata, "PDF/X-4 requires /Catalog /Metadata XMP stream to be uncompressed."
+        xmp_text = metadata.read_bytes().decode("utf-8")
+        assert "PDF/X-4" in xmp_text and "GTS_PDFXVersion" in xmp_text, (
+            "XMP /Metadata is missing pdfxid:GTS_PDFXVersion = PDF/X-4."
+        )
+
+
+# ==============================================================================
+# Single-Sheet End-to-End Generation Pipeline
+# ==============================================================================
+
+def generate_calendar_sheet_pdf(
+    *,
+    slot: int,
+    source_image_path: Path,
+    output_pdf_path: Path | None = None,
+    calendar_year: int,
+    location: str,
+    srgb_icc: ICCProfileInfo,
+    output_icc: ICCProfileInfo,
+    font_sizing: FontSizing | None = None,
+) -> GeneratedSheetResult:
+    """Generate and self-audit a single PDF/X-4 calendar sheet (slot 1..12 or cover 13)."""
+    target_pdf_path = (
+        source_image_path.with_suffix(".pdf") if output_pdf_path is None else output_pdf_path
+    )
+    target_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    resolved_sizing = register_font_and_compute_sizing() if font_sizing is None else font_sizing
+
+    page_w_pt = MEDIABOX_WIDTH_MM * PT_PER_MM
+    page_h_pt = MEDIABOX_HEIGHT_MM * PT_PER_MM
+    trim_inset_pt = TRIM_INSET_MM * PT_PER_MM
+    rect_h_pt = RECTANGLE_HEIGHT_MM * PT_PER_MM
+    usable_width_pt = page_w_pt - 2.0 * (HORIZONTAL_MARGIN_MM * PT_PER_MM)
+
+    layout = build_and_validate_sheet_layout(
+        year=calendar_year,
+        slot=slot,
+        location=location,
+        font_sizing=resolved_sizing,
+        usable_width_pt=usable_width_pt,
+    )
+
+    validated_image = load_and_validate_image(source_image_path)
+
+    overlay_pdf_bytes = build_reportlab_overlay_pdf(
+        page_w_pt=page_w_pt,
+        page_h_pt=page_h_pt,
+        rect_h_pt=rect_h_pt,
+        font_sizing=resolved_sizing,
+        layout=layout,
+    )
+
+    if slot == 13:
+        doc_title = f"Photo Calendar - Cover {calendar_year} ({location})"
+    else:
+        doc_title = f"Photo Calendar - {layout.display_label} {calendar_year} ({location})"
+
+    # Assemble and audit entirely in memory (io.BytesIO) before a single direct write to disk
+    # (avoids randomized .tmp creation + os.replace() renames that trigger AV ransomware heuristics)
+    pdf_bytes = assemble_pdfx4_document(
+        overlay_pdf_bytes=overlay_pdf_bytes,
+        input_image=validated_image,
+        srgb_icc=srgb_icc,
+        output_icc=output_icc,
+        page_w_pt=page_w_pt,
+        page_h_pt=page_h_pt,
+        trim_inset_pt=trim_inset_pt,
+        document_title=doc_title,
+        seed_tag=f"{calendar_year}-slot{slot:02d}|{location}",
+    )
+    self_audit_pdfx4(pdf_bytes, validated_image)
+
+    try:
+        target_pdf_path.write_bytes(pdf_bytes)
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Cannot write '{target_pdf_path}' because the file is locked or open in another "
+            f"application (such as a PDF viewer). Please close it and try again."
+        ) from exc
+
+    self_audit_pdfx4(target_pdf_path, validated_image)
+
+    side_margin_mm = (MEDIABOX_WIDTH_MM - layout.total_width_mm) / 2.0
+    return GeneratedSheetResult(
+        slot=slot,
+        slot_label=SLOT_ENGLISH_LABELS[slot],
+        source_image_path=source_image_path,
+        output_pdf_path=target_pdf_path,
+        source_format=validated_image.source_format,
+        bits_per_component=validated_image.bits_per_component,
+        width_px=validated_image.width_px,
+        height_px=validated_image.height_px,
+        source_icc_description=validated_image.icc_info.description,
+        row_width_mm=layout.total_width_mm,
+        side_margin_mm=side_margin_mm,
+    )
+
+
+# ==============================================================================
+# UI Preview Thumbnail Helper (UI Preview Only — NEVER Used for PDF Embedding)
+# ==============================================================================
+
+def load_ui_preview_thumbnail(image_path: Path, box_w: int, box_h: int) -> tuple[Image.Image, str]:
+    """Build a downscaled 8-bit RGB Pillow preview thumbnail for a JPEG or 8/16-bit TIFF."""
+    ext = image_path.suffix.lower()
+    info_summary = image_path.name
+
+    if ext in TIFF_EXTENSIONS:
+        with tifffile.TiffFile(image_path) as tf:
+            page = tf.pages[0]
+            arr = page.asarray()
+            planar_config = int(page.planarconfig) if page.planarconfig is not None else 1
+            if planar_config == 2 and arr.ndim == 3 and arr.shape[0] in (3, 4):
+                arr = np.moveaxis(arr, 0, -1)
+
+            orig_h, orig_w = int(arr.shape[0]), int(arr.shape[1])
+            raw_bps = page.bitspersample
+            bps = int(raw_bps[0]) if isinstance(raw_bps, tuple) else int(raw_bps)
+
+            if arr.dtype == np.uint16 or (arr.dtype.kind == "u" and arr.dtype.itemsize == 2):
+                arr8 = (arr >> 8).astype(np.uint8)
+            elif arr.dtype == np.uint8:
+                arr8 = arr
+            else:
+                scaled = np.clip(arr.astype(np.float32), 0.0, 255.0).astype(np.uint8)
+                arr8 = scaled
+
+            if arr8.ndim == 2:
+                pil_img = Image.fromarray(arr8, mode="L").convert("RGB")
+            elif arr8.ndim == 3 and arr8.shape[2] >= 3:
+                pil_img = Image.fromarray(np.ascontiguousarray(arr8[:, :, :3]), mode="RGB")
+            else:
+                raise ValueError(f"Unsupported TIFF preview shape {arr.shape}")
+
+            info_summary = f"{image_path.name}\n{orig_w} × {orig_h} px ({bps}-bit TIFF)"
+    else:
+        with Image.open(image_path) as raw_img:
+            orig_w, orig_h = raw_img.size
+            transposed = ImageOps.exif_transpose(raw_img)
+            pil_img = transposed.convert("RGB")
+            info_summary = f"{image_path.name}\n{orig_w} × {orig_h} px (JPEG)"
+
+    fitted = ImageOps.contain(pil_img, (max(16, box_w), max(16, box_h)), method=Image.Resampling.LANCZOS)
+    return fitted, info_summary
+
+
+# ==============================================================================
+# Windows 11 High-DPI Initialization & Tkinter Tooltip / Thumbnail Widgets
+# ==============================================================================
+
+def configure_windows_high_dpi_and_appid() -> None:
+    """Enable Per-Monitor v2 High-DPI awareness and set Windows 11 Taskbar AppUserModelID."""
+    if sys.platform != "win32":
+        return
+
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+    # 1. Per-Monitor v2 DPI awareness (Windows 10 1703+ / Windows 11)
+    try:
+        dpi_context_per_monitor_v2 = ctypes.c_void_p(-4)
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(dpi_context_per_monitor_v2):
+            return
+    except Exception:
+        pass
+
+    # 2. Fallback: shcore PROCESS_PER_MONITOR_DPI_AWARE (2)
+    try:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except Exception:
+        pass
+
+    # 3. Fallback: Vista+ system DPI aware
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def get_window_dpi(root: tk.Misc) -> float:
+    """Query the physical monitor DPI for the Tk root window on Windows 11."""
+    if sys.platform == "win32":
+        try:
+            hwnd = root.winfo_id()
+            dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd))
+            if dpi >= 72:
+                return float(dpi)
+        except Exception:
+            pass
+    try:
+        dpi_val = float(root.winfo_fpixels("1i"))
+        if dpi_val >= 72.0:
+            return dpi_val
+    except Exception:
+        pass
+    return 96.0
+
+
+def render_svg_icon_photoimages(root: tk.Misc) -> list[tk.PhotoImage]:
+    """Render embedded APP_ICON_SVG to in-memory PNGs via resvg-py for Tk window & taskbar icons."""
+    photos: list[tk.PhotoImage] = []
+    for size_px in (64, 48, 32, 16):
+        png_bytes = bytes(
+            resvg_py.svg_to_bytes(
+                svg_string=APP_ICON_SVG,
+                width=size_px,
+                height=size_px,
+                skip_system_fonts=True,
+            )
+        )
+        photos.append(tk.PhotoImage(master=root, data=png_bytes))
+    return photos
+
+
+class HoverTooltip:
+    """Lightweight Windows 11 style hover tooltip for full filenames and paths."""
+
+    def __init__(self, widget: tk.Widget, text: str = "") -> None:
+        self._widget = widget
+        self.text = text
+        self._tip_window: tk.Toplevel | None = None
+        self._after_id: str | None = None
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Leave>", self._on_leave, add="+")
+        widget.bind("<ButtonPress>", self._on_leave, add="+")
+
+    def _on_enter(self, _event: tk.Event[tk.Misc]) -> None:
+        self._cancel_scheduled()
+        if self.text:
+            self._after_id = self._widget.after(420, self._show)
+
+    def _on_leave(self, _event: tk.Event[tk.Misc]) -> None:
+        self._cancel_scheduled()
+        self._hide()
+
+    def _cancel_scheduled(self) -> None:
+        if self._after_id is not None:
+            try:
+                self._widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self) -> None:
+        if self._tip_window is not None or not self.text:
+            return
+        x = self._widget.winfo_rootx() + 12
+        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
+        tw = tk.Toplevel(self._widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        label = tk.Label(
+            tw,
+            text=self.text,
+            justify=tk.LEFT,
+            background="#1E293B",
+            foreground="#F8FAFC",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=5,
+            font=("Segoe UI", 9),
+        )
+        label.pack()
+        self._tip_window = tw
+
+    def _hide(self) -> None:
+        if self._tip_window is not None:
+            try:
+                self._tip_window.destroy()
+            except Exception:
+                pass
+            self._tip_window = None
+
+
+class SlotThumbnailCard(ttk.Frame):
+    """Single 3:2 landscape thumbnail slot card (January..December, Cover)."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        slot: int,
+        slot_label: str,
+        thumb_w: int,
+        thumb_h: int,
+        dpi_scale: float,
+    ) -> None:
+        super().__init__(parent, padding=(6, 6, 6, 6), style="Card.TFrame")
+        self.slot = slot
+        self.slot_label = slot_label
+        self.thumb_w = thumb_w
+        self.thumb_h = thumb_h
+        self._dpi_scale = dpi_scale
+        self._photo_image: ImageTk.PhotoImage | None = None
+
+        self.canvas = tk.Canvas(
+            self,
+            width=thumb_w,
+            height=thumb_h,
+            highlightthickness=0,
+            bd=0,
+            background="#F8FAFC",
+        )
+        self.canvas.pack(anchor=tk.CENTER)
+
+        self.month_label = ttk.Label(
+            self,
+            text=slot_label,
+            style="SlotTitle.TLabel",
+            anchor=tk.CENTER,
+        )
+        self.month_label.pack(fill=tk.X, pady=(5, 0))
+
+        self.file_label = ttk.Label(
+            self,
+            text="Empty",
+            style="SlotFileMuted.TLabel",
+            anchor=tk.CENTER,
+        )
+        self.file_label.pack(fill=tk.X)
+
+        self._canvas_tooltip = HoverTooltip(self.canvas, "")
+        self._file_tooltip = HoverTooltip(self.file_label, "")
+
+        self.show_empty()
+
+    def show_empty(self) -> None:
+        """Render crisp bordered placeholder box with corner-to-corner diagonal cross."""
+        self._photo_image = None
+        w, h = self.thumb_w, self.thumb_h
+        line_w = max(1, round(1.2 * self._dpi_scale))
+
+        self.canvas.configure(background="#F8FAFC")
+        self.canvas.delete("all")
+        self.canvas.create_line(
+            2, 2, w - 3, h - 3,
+            fill="#CBD5E1",
+            width=line_w,
+        )
+        self.canvas.create_line(
+            w - 3, 2, 2, h - 3,
+            fill="#CBD5E1",
+            width=line_w,
+        )
+        self.canvas.create_rectangle(
+            1, 1, w - 2, h - 2,
+            outline="#94A3B8",
+            width=max(1, round(1.0 * self._dpi_scale)),
+        )
+        self.file_label.configure(text="Empty", style="SlotFileMuted.TLabel")
+        empty_tip = f"Slot {self.slot:02d} ({self.slot_label}) — no image loaded"
+        self._canvas_tooltip.text = empty_tip
+        self._file_tooltip.text = empty_tip
+
+    def show_image(self, image_path: Path, pil_preview: Image.Image, info_summary: str) -> None:
+        """Render scaled preview thumbnail inside the 3:2 frame with truncated filename & tooltip."""
+        w, h = self.thumb_w, self.thumb_h
+        self._photo_image = ImageTk.PhotoImage(pil_preview, master=self.canvas)
+
+        self.canvas.configure(background="#E2E8F0")
+        self.canvas.delete("all")
+        self.canvas.create_image(w // 2, h // 2, image=self._photo_image, anchor=tk.CENTER)
+        self.canvas.create_rectangle(
+            1, 1, w - 2, h - 2,
+            outline="#64748B",
+            width=max(1, round(1.0 * self._dpi_scale)),
+        )
+
+        display_name = self._truncate_filename(image_path.name, max_chars=22)
+        self.file_label.configure(text=display_name, style="SlotFileLoaded.TLabel")
+        full_tip = f"Slot {self.slot:02d} ({self.slot_label})\n{info_summary}\n{image_path}"
+        self._canvas_tooltip.text = full_tip
+        self._file_tooltip.text = full_tip
+
+    @staticmethod
+    def _truncate_filename(filename: str, max_chars: int = 22) -> str:
+        if len(filename) <= max_chars:
+            return filename
+        keep_head = max(8, (max_chars - 1) // 2)
+        keep_tail = max(6, max_chars - 1 - keep_head)
+        return f"{filename[:keep_head]}…{filename[-keep_tail:]}"
+
+
+# ==============================================================================
+# Main Windows 11 Tkinter GUI Application
+# ==============================================================================
+
+class PhotoCalendarApp:
+    """Single-window Windows 11 High-DPI Photo Calendar PDF/X-4 generator GUI."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(APP_TITLE)
+
+        # Resolve High-DPI scaling
+        self.root.update_idletasks()
+        self.dpi = get_window_dpi(self.root)
+        self.dpi_scale = max(1.0, self.dpi / 96.0)
+        try:
+            self.root.tk.call("tk", "scaling", self.dpi / 72.0)
+        except Exception:
+            pass
+
+        # Render embedded SVG icon to PNGs and set window/taskbar icon
+        self._icon_images: list[tk.PhotoImage] = []
+        try:
+            self._icon_images = render_svg_icon_photoimages(self.root)
+            if self._icon_images:
+                self.root.iconphoto(True, *self._icon_images)
+        except Exception as exc:
+            LOGGER.warning("Could not apply SVG window icon: %s", exc)
+
+        # Application state
+        self.slot_paths: dict[int, Path] = {}
+        self.calendar_year: int = determine_target_calendar_year()
+        self._last_image_dir: Path | None = None
+        self._is_generating: bool = False
+        self._cancel_event = threading.Event()
+        self._worker_queue: queue.Queue[tuple[object, ...]] = queue.Queue()
+        self._worker_thread: threading.Thread | None = None
+
+        # Progressive thumbnail loader state
+        self._is_loading_thumbnails: bool = False
+        self._thumb_generation_id: int = 0
+        self._thumb_loaded_in_batch: int = 0
+        self._thumb_preview_errors: list[str] = []
+        self._thumb_queue: queue.Queue[tuple[object, ...]] = queue.Queue()
+        self._thumb_thread: threading.Thread | None = None
+
+        # Tk Variables
+        self.country_var = tk.StringVar(master=self.root, value=DEFAULT_CALENDAR_LOCATION)
+        self.layout_var = tk.StringVar(master=self.root, value=DEFAULT_LAYOUT_NAME)
+        self.resolution_var = tk.StringVar(
+            master=self.root, value=f"{PRINTER_RESOLUTION_DPI} dpi"
+        )
+        initial_profile = str(OUTPUT_PROFILE_PATH) if OUTPUT_PROFILE_PATH.is_file() else ""
+        self.profile_path_var = tk.StringVar(master=self.root, value=initial_profile)
+        self.image_rendering_intent_var = tk.StringVar(
+            master=self.root, value=DEFAULT_IMAGE_RENDERING_INTENT
+        )
+        self.black_point_compensation_var = tk.BooleanVar(
+            master=self.root, value=DEFAULT_BLACK_POINT_COMPENSATION
+        )
+        initial_gs_path = str(GHOSTSCRIPT_PATH) if GHOSTSCRIPT_PATH.is_file() else ""
+        self.ghostscript_path_var = tk.StringVar(master=self.root, value=initial_gs_path)
+        self.printer_var = tk.StringVar(master=self.root, value="")
+        self.year_display_var = tk.StringVar(
+            master=self.root,
+            value=f"{self.calendar_year}",
+        )
+        self.slot_summary_var = tk.StringVar(master=self.root, value="0 of 13 slots loaded")
+        self.status_var = tk.StringVar(
+            master=self.root,
+            value="Ready — load JPEG or TIFF images named month01..month13.",
+        )
+
+        self._configure_styles()
+        self._build_ui()
+        self._populate_printers()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
+
+    def _px(self, base_px: int) -> int:
+        return round(base_px * self.dpi_scale)
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+
+        for std_font_name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            try:
+                f = tkfont.nametofont(std_font_name)
+                f.configure(family="Segoe UI", size=9)
+            except Exception:
+                pass
+
+        self.root.configure(background="#F1F5F9")
+        style.configure("App.TFrame", background="#F1F5F9")
+        style.configure("Card.TFrame", background="#FFFFFF", relief="solid", borderwidth=1)
+        style.configure(
+            "HeaderTitle.TLabel",
+            background="#F1F5F9",
+            foreground="#0F172A",
+            font=("Segoe UI Semibold", 13),
+        )
+        style.configure(
+            "HeaderMeta.TLabel",
+            background="#F1F5F9",
+            foreground="#475569",
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "SlotTitle.TLabel",
+            background="#FFFFFF",
+            foreground="#0F172A",
+            font=("Segoe UI Semibold", 9),
+        )
+        style.configure(
+            "SlotFileMuted.TLabel",
+            background="#FFFFFF",
+            foreground="#94A3B8",
+            font=("Segoe UI", 8),
+        )
+        style.configure(
+            "SlotFileLoaded.TLabel",
+            background="#FFFFFF",
+            foreground="#334155",
+            font=("Segoe UI", 8),
+        )
+        style.configure(
+            "YearValue.TLabel",
+            foreground="#0F172A",
+            font=("Segoe UI Semibold", 10),
+        )
+        style.configure(
+            "Status.TLabel",
+            background="#F1F5F9",
+            foreground="#334155",
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Primary.TButton",
+            font=("Segoe UI Semibold", 10),
+            padding=(self._px(14), self._px(5)),
+        )
+        style.configure(
+            "Toolbar.TButton",
+            font=("Segoe UI", 9),
+            padding=(self._px(10), self._px(4)),
+        )
+
+    def _build_ui(self) -> None:
+        pad_outer = self._px(14)
+        main = ttk.Frame(self.root, padding=(pad_outer, pad_outer, pad_outer, pad_outer), style="App.TFrame")
+        main.pack(fill=tk.BOTH, expand=True)
+
+        # 1. Top Toolbar
+        toolbar = ttk.Frame(main, style="App.TFrame")
+        toolbar.pack(fill=tk.X, pady=(0, self._px(10)))
+
+        title_lbl = ttk.Label(toolbar, text="Calendar Sheets (Months 01–12 & Cover)", style="HeaderTitle.TLabel")
+        title_lbl.pack(side=tk.LEFT)
+
+        self.clear_btn = ttk.Button(
+            toolbar,
+            text="Clear",
+            style="Toolbar.TButton",
+            command=self.on_clear_images,
+        )
+        self.clear_btn.pack(side=tk.RIGHT, padx=(self._px(6), 0))
+
+        self.load_btn = ttk.Button(
+            toolbar,
+            text="Load Images…",
+            style="Toolbar.TButton",
+            command=self.on_load_images,
+        )
+        self.load_btn.pack(side=tk.RIGHT)
+
+        slot_count_lbl = ttk.Label(toolbar, textvariable=self.slot_summary_var, style="HeaderMeta.TLabel")
+        slot_count_lbl.pack(side=tk.RIGHT, padx=(0, self._px(14)))
+
+        # 2. 13-Slot Thumbnail Grid (5 columns x 3 rows, 3:2 landscape thumbnails)
+        grid_frame = ttk.Frame(main, style="App.TFrame")
+        grid_frame.pack(fill=tk.X, pady=(0, self._px(12)))
+
+        thumb_w = self._px(150)
+        thumb_h = self._px(100)
+        cols = 5
+        for col_idx in range(cols):
+            grid_frame.columnconfigure(col_idx, weight=1, uniform="slot_col")
+
+        self.cards: dict[int, SlotThumbnailCard] = {}
+        card_gap = self._px(5)
+        for slot in range(1, 14):
+            row_idx, col_idx = divmod(slot - 1, cols)
+            card = SlotThumbnailCard(
+                grid_frame,
+                slot=slot,
+                slot_label=SLOT_ENGLISH_LABELS[slot],
+                thumb_w=thumb_w,
+                thumb_h=thumb_h,
+                dpi_scale=self.dpi_scale,
+            )
+            card.grid(
+                row=row_idx,
+                column=col_idx,
+                padx=card_gap,
+                pady=card_gap,
+                sticky="nsew",
+            )
+            self.cards[slot] = card
+
+        # 3. Configuration Panel
+        cfg_frame = ttk.LabelFrame(
+            main,
+            text=" Print & Color Management Configuration ",
+            padding=(self._px(12), self._px(8), self._px(12), self._px(10)),
+        )
+        cfg_frame.pack(fill=tk.X, pady=(0, self._px(10)))
+        cfg_frame.columnconfigure(1, weight=1)
+        cfg_frame.columnconfigure(3, weight=1)
+
+        row_pad_y = self._px(4)
+        lbl_pad_x = (0, self._px(8))
+
+        # Row 0: Country / Region & Target Year
+        ttk.Label(cfg_frame, text="Country / Region:").grid(
+            row=0, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        self.country_combo = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.country_var,
+            values=list(COUNTRY_OPTIONS),
+            state="readonly",
+        )
+        self.country_combo.grid(row=0, column=1, sticky=tk.EW, padx=(0, self._px(18)), pady=row_pad_y)
+
+        ttk.Label(cfg_frame, text="Calendar Year:").grid(
+            row=0, column=2, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        self.year_value_label = ttk.Label(
+            cfg_frame,
+            textvariable=self.year_display_var,
+            style="YearValue.TLabel",
+        )
+        self.year_value_label.grid(row=0, column=3, sticky=tk.W, pady=row_pad_y)
+
+        # Row 1: Layout & Printer Resolution
+        ttk.Label(cfg_frame, text="Layout:").grid(
+            row=1, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        self.layout_combo = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.layout_var,
+            values=list(LAYOUT_OPTIONS),
+            state="readonly",
+        )
+        self.layout_combo.grid(row=1, column=1, sticky=tk.EW, padx=(0, self._px(18)), pady=row_pad_y)
+
+        ttk.Label(cfg_frame, text="Printer Resolution:").grid(
+            row=1, column=2, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        self.resolution_combo = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.resolution_var,
+            values=list(PRINTER_RESOLUTION_OPTIONS),
+            state="readonly",
+        )
+        self.resolution_combo.grid(row=1, column=3, sticky=tk.EW, pady=row_pad_y)
+
+        # Row 2: Printer (Windows Local & Network Printers)
+        ttk.Label(cfg_frame, text="Printer:").grid(
+            row=2, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        self.printer_combo = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.printer_var,
+            state="readonly",
+        )
+        self.printer_combo.grid(row=2, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+
+        # Row 3: Printer Colour Profile (Read-only path display + Browse…)
+        ttk.Label(cfg_frame, text="Printer Colour Profile:").grid(
+            row=3, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        profile_row = ttk.Frame(cfg_frame)
+        profile_row.grid(row=3, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+        profile_row.columnconfigure(0, weight=1)
+
+        self.profile_entry = ttk.Entry(
+            profile_row,
+            textvariable=self.profile_path_var,
+            state="readonly",
+        )
+        self.profile_entry.grid(row=0, column=0, sticky=tk.EW, padx=(0, self._px(8)))
+        self._profile_tooltip = HoverTooltip(self.profile_entry, self.profile_path_var.get())
+
+        self.browse_profile_btn = ttk.Button(
+            profile_row,
+            text="Browse…",
+            style="Toolbar.TButton",
+            command=self.on_browse_profile,
+        )
+        self.browse_profile_btn.grid(row=0, column=1, sticky=tk.E)
+
+        # Row 4: Rendering Intent (images) & Black Point Compensation (GUI state only for now)
+        ttk.Label(cfg_frame, text="Rendering Intent (images):").grid(
+            row=4, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        self.rendering_intent_combo = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.image_rendering_intent_var,
+            values=list(IMAGE_RENDERING_INTENT_OPTIONS),
+            state="readonly",
+        )
+        self.rendering_intent_combo.grid(
+            row=4, column=1, sticky=tk.EW, padx=(0, self._px(18)), pady=row_pad_y
+        )
+
+        self.bpc_checkbutton = ttk.Checkbutton(
+            cfg_frame,
+            text="Black Point Compensation",
+            variable=self.black_point_compensation_var,
+        )
+        self.bpc_checkbutton.grid(row=4, column=2, columnspan=2, sticky=tk.W, pady=row_pad_y)
+
+        # Row 5: Ghostscript path (Read-only path display + Browse…; GUI state only for now)
+        ttk.Label(cfg_frame, text="Ghostscript path:").grid(
+            row=5, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
+        )
+        gs_row = ttk.Frame(cfg_frame)
+        gs_row.grid(row=5, column=1, columnspan=3, sticky=tk.EW, pady=row_pad_y)
+        gs_row.columnconfigure(0, weight=1)
+
+        self.ghostscript_entry = ttk.Entry(
+            gs_row,
+            textvariable=self.ghostscript_path_var,
+            state="readonly",
+        )
+        self.ghostscript_entry.grid(row=0, column=0, sticky=tk.EW, padx=(0, self._px(8)))
+        self._ghostscript_tooltip = HoverTooltip(
+            self.ghostscript_entry, self.ghostscript_path_var.get()
+        )
+
+        self.browse_ghostscript_btn = ttk.Button(
+            gs_row,
+            text="Browse…",
+            style="Toolbar.TButton",
+            command=self.on_browse_ghostscript,
+        )
+        self.browse_ghostscript_btn.grid(row=0, column=1, sticky=tk.E)
+
+        # 4. Footer: Progress Bar, Status Label, & "Create PDFs" Button
+        footer = ttk.Frame(main, style="App.TFrame")
+        footer.pack(fill=tk.X)
+        footer.columnconfigure(0, weight=1)
+
+        progress_col = ttk.Frame(footer, style="App.TFrame")
+        progress_col.grid(row=0, column=0, sticky=tk.EW, padx=(0, self._px(14)))
+        progress_col.columnconfigure(0, weight=1)
+
+        self.progressbar = ttk.Progressbar(
+            progress_col,
+            orient=tk.HORIZONTAL,
+            mode="determinate",
+            maximum=100.0,
+            value=0.0,
+        )
+        self.progressbar.grid(row=0, column=0, sticky=tk.EW, pady=(0, self._px(3)))
+
+        self.status_label = ttk.Label(
+            progress_col,
+            textvariable=self.status_var,
+            style="Status.TLabel",
+        )
+        self.status_label.grid(row=1, column=0, sticky=tk.W)
+
+        self.create_pdfs_btn = ttk.Button(
+            footer,
+            text="Create PDFs",
+            style="Primary.TButton",
+            command=self.on_create_pdfs,
+        )
+        self.create_pdfs_btn.grid(row=0, column=1, sticky=tk.E)
+
+        self.root.update_idletasks()
+        req_w = self.root.winfo_reqwidth()
+        req_h = self.root.winfo_reqheight()
+        self.root.minsize(req_w, req_h)
+
+    def _populate_printers(self) -> None:
+        printers, default_printer = enumerate_windows_printers()
+        self._has_printers = bool(printers)
+        if printers:
+            self.printer_combo.configure(values=printers, state="readonly")
+            if default_printer and default_printer in printers:
+                self.printer_var.set(default_printer)
+            else:
+                self.printer_var.set(printers[0])
+        else:
+            self.printer_combo.configure(values=["No printers found"], state="disabled")
+            self.printer_var.set("No printers found")
+
+    def _update_slot_summary(self) -> None:
+        count = len(self.slot_paths)
+        self.slot_summary_var.set(f"{count} of 13 slots loaded")
+
+    # --------------------------------------------------------------------------
+    # Image Loading & Progressive Slot Thumbnail Population
+    # --------------------------------------------------------------------------
+
+    def on_load_images(self) -> None:
+        if self._is_generating or self._is_loading_thumbnails:
+            return
+
+        init_dir = str(self._last_image_dir) if self._last_image_dir and self._last_image_dir.is_dir() else None
+        selected = filedialog.askopenfilenames(
+            parent=self.root,
+            title="Select Calendar Images (month01..month13)",
+            initialdir=init_dir,
+            filetypes=[
+                ("JPEG & TIFF Images", "*.jpg *.jpeg *.tif *.tiff"),
+                ("JPEG Images", "*.jpg *.jpeg"),
+                ("TIFF Images", "*.tif *.tiff"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if not selected:
+            return
+
+        paths = [Path(p) for p in selected]
+        self._last_image_dir = paths[0].parent
+        self.assign_image_files(paths, show_dialogs=True)
+
+    def assign_image_files(self, paths: list[Path], *, show_dialogs: bool = True) -> None:
+        """Parse filenames into slots 1..13 and populate thumbnail cards progressively."""
+        if self._is_generating or self._is_loading_thumbnails:
+            return
+
+        unmatched_names: list[str] = []
+        unsupported_ext_names: list[str] = []
+        batch_slot_map: dict[int, list[Path]] = {}
+
+        for path in paths:
+            if path.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                unsupported_ext_names.append(path.name)
+                continue
+
+            slot = extract_slot_from_filename(path)
+            if slot is None:
+                unmatched_names.append(path.name)
+                continue
+
+            batch_slot_map.setdefault(slot, []).append(path)
+
+        duplicate_warnings: list[str] = []
+        queued_jobs: list[tuple[int, Path, int, int]] = []
+
+        for slot in sorted(batch_slot_map):
+            candidates = batch_slot_map[slot]
+            chosen_path = candidates[-1]  # Keep the last one if multiple map to the same slot
+            if len(candidates) > 1:
+                names_list = ", ".join(p.name for p in candidates)
+                duplicate_warnings.append(
+                    f"Slot {slot:02d} ({SLOT_ENGLISH_LABELS[slot]}): {names_list} → kept '{chosen_path.name}'"
+                )
+            card = self.cards[slot]
+            queued_jobs.append((slot, chosen_path, card.thumb_w - 4, card.thumb_h - 4))
+
+        initial_warnings: list[str] = []
+        if unsupported_ext_names:
+            initial_warnings.append(
+                "Skipped unsupported file extension(s) (expected .jpg, .jpeg, .tif, .tiff):\n  • "
+                + "\n  • ".join(unsupported_ext_names)
+            )
+        if unmatched_names:
+            initial_warnings.append(
+                "Skipped filename(s) not matching month01..month13 (or month_01 / month-01):\n  • "
+                + "\n  • ".join(unmatched_names)
+            )
+        if duplicate_warnings:
+            initial_warnings.append(
+                "Multiple files mapped to the same slot (kept the last file in selection):\n  • "
+                + "\n  • ".join(duplicate_warnings)
+            )
+
+        if not queued_jobs:
+            if initial_warnings and show_dialogs:
+                messagebox.showwarning(
+                    "Image Slot Assignment Warning",
+                    "\n\n".join(initial_warnings),
+                    parent=self.root,
+                )
+            return
+
+        # Mark queued cards with an immediate "Loading…" caption and start progressive worker
+        for slot, _chosen_path, _bw, _bh in queued_jobs:
+            self.cards[slot].file_label.configure(text="Loading…", style="SlotFileMuted.TLabel")
+
+        self._thumb_generation_id += 1
+        gen_id = self._thumb_generation_id
+        self._is_loading_thumbnails = True
+        self._thumb_loaded_in_batch = 0
+        self._thumb_preview_errors = []
+
+        self.load_btn.configure(state="disabled")
+        self.create_pdfs_btn.configure(state="disabled")
+        self.progressbar.configure(maximum=float(len(queued_jobs)), value=0.0)
+        first_slot_label = SLOT_ENGLISH_LABELS[queued_jobs[0][0]]
+        self.status_var.set(f"Loading thumbnail 1/{len(queued_jobs)} ({first_slot_label})…")
+        self.root.update_idletasks()
+
+        self._thumb_thread = threading.Thread(
+            target=self._run_thumbnail_worker,
+            kwargs={
+                "gen_id": gen_id,
+                "queued_jobs": queued_jobs,
+                "initial_warnings": initial_warnings,
+                "show_dialogs": show_dialogs,
+            },
+            daemon=True,
+        )
+        self._thumb_thread.start()
+        self.root.after(15, self._poll_thumbnail_queue)
+
+    def _run_thumbnail_worker(
+        self,
+        *,
+        gen_id: int,
+        queued_jobs: list[tuple[int, Path, int, int]],
+        initial_warnings: list[str],
+        show_dialogs: bool,
+    ) -> None:
+        total = len(queued_jobs)
+        for idx, (slot, chosen_path, box_w, box_h) in enumerate(queued_jobs, start=1):
+            if gen_id != self._thumb_generation_id:
+                return
+            try:
+                preview_img, info_summary = load_ui_preview_thumbnail(chosen_path, box_w, box_h)
+            except Exception as exc:
+                self._thumb_queue.put(
+                    ("slot_error", gen_id, idx, total, slot, chosen_path, str(exc))
+                )
+                continue
+
+            if gen_id != self._thumb_generation_id:
+                return
+            self._thumb_queue.put(
+                ("slot_ready", gen_id, idx, total, slot, chosen_path, preview_img, info_summary)
+            )
+
+        if gen_id == self._thumb_generation_id:
+            self._thumb_queue.put(("batch_done", gen_id, total, initial_warnings, show_dialogs))
+
+    def _poll_thumbnail_queue(self) -> None:
+        if not self._is_loading_thumbnails:
+            return
+
+        # Pop at most ONE current-generation item per UI tick so each thumbnail paints progressively
+        msg: tuple[object, ...] | None = None
+        while True:
+            try:
+                candidate = self._thumb_queue.get_nowait()
+            except queue.Empty:
+                break
+            if candidate[1] == self._thumb_generation_id:
+                msg = candidate
+                break
+
+        if msg is None:
+            self.root.after(20, self._poll_thumbnail_queue)
+            return
+
+        kind = msg[0]
+        if kind == "slot_ready":
+            _, _gen_id, idx, total, slot, chosen_path, preview_img, info_summary = msg
+            slot_int = int(slot)  # type: ignore[arg-type]
+            idx_int = int(idx)  # type: ignore[arg-type]
+            total_int = int(total)  # type: ignore[arg-type]
+            path_obj: Path = chosen_path  # type: ignore[assignment]
+            pil_img: Image.Image = preview_img  # type: ignore[assignment]
+
+            self.slot_paths[slot_int] = path_obj
+            self._thumb_loaded_in_batch += 1
+            self.cards[slot_int].show_image(path_obj, pil_img, str(info_summary))
+            self._update_slot_summary()
+            self.progressbar.configure(value=float(idx_int))
+            self.status_var.set(
+                f"Loaded thumbnail {idx_int}/{total_int} ({SLOT_ENGLISH_LABELS[slot_int]})…"
+            )
+            self.root.update_idletasks()
+            self.root.after(15, self._poll_thumbnail_queue)
+
+        elif kind == "slot_error":
+            _, _gen_id, idx, _total, slot, chosen_path, err_text = msg
+            slot_int = int(slot)  # type: ignore[arg-type]
+            idx_int = int(idx)  # type: ignore[arg-type]
+            path_obj = chosen_path  # type: ignore[assignment]
+            self._thumb_preview_errors.append(f"{path_obj.name}: {err_text}")
+
+            if slot_int in self.slot_paths:
+                prev_name = SlotThumbnailCard._truncate_filename(self.slot_paths[slot_int].name)
+                self.cards[slot_int].file_label.configure(
+                    text=prev_name, style="SlotFileLoaded.TLabel"
+                )
+            else:
+                self.cards[slot_int].show_empty()
+
+            self.progressbar.configure(value=float(idx_int))
+            self.root.update_idletasks()
+            self.root.after(15, self._poll_thumbnail_queue)
+
+        elif kind == "batch_done":
+            _, _gen_id, _total, initial_warnings, show_dialogs = msg
+            self._is_loading_thumbnails = False
+            if not self._is_generating:
+                self.load_btn.configure(state="normal")
+                self.create_pdfs_btn.configure(state="normal")
+
+            if self._thumb_loaded_in_batch > 0:
+                self.status_var.set(
+                    f"Loaded {self._thumb_loaded_in_batch} slot(s) — "
+                    f"{len(self.slot_paths)} of 13 total ready."
+                )
+            else:
+                self.status_var.set("No valid image previews loaded.")
+
+            all_warnings = list(initial_warnings)  # type: ignore[arg-type]
+            if self._thumb_preview_errors:
+                all_warnings.append(
+                    "Could not read image preview:\n  • "
+                    + "\n  • ".join(self._thumb_preview_errors)
+                )
+            if all_warnings and bool(show_dialogs):
+                messagebox.showwarning(
+                    "Image Slot Assignment Warning",
+                    "\n\n".join(all_warnings),
+                    parent=self.root,
+                )
+
+    def on_clear_images(self) -> None:
+        if self._is_generating:
+            return
+        # Cancel any in-flight progressive thumbnail load immediately
+        self._thumb_generation_id += 1
+        if self._is_loading_thumbnails:
+            self._is_loading_thumbnails = False
+            self.load_btn.configure(state="normal")
+            self.create_pdfs_btn.configure(state="normal")
+
+        self.slot_paths.clear()
+        for card in self.cards.values():
+            card.show_empty()
+        self._update_slot_summary()
+        self.progressbar.configure(value=0.0)
+        self.status_var.set("Cleared all image slots.")
+
+    def on_browse_profile(self) -> None:
+        if self._is_generating:
+            return
+
+        current_val = self.profile_path_var.get().strip()
+        if current_val and Path(current_val).parent.is_dir():
+            init_dir = str(Path(current_val).parent)
+        elif WINDOWS_COLOR_DIR.is_dir():
+            init_dir = str(WINDOWS_COLOR_DIR)
+        else:
+            init_dir = str(Path.cwd())
+
+        chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="Select Printer ICC Colour Profile",
+            initialdir=init_dir,
+            filetypes=[
+                ("ICC Colour Profiles", "*.icc *.icm"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+
+        chosen_path = Path(chosen)
+        try:
+            icc_info = inspect_icc_profile(chosen_path.read_bytes(), chosen_path.stem)
+        except Exception as exc:
+            messagebox.showerror(
+                "Invalid ICC Colour Profile",
+                f"The selected file is not a valid ICC colour profile:\n\n{chosen_path}\n\n{exc}",
+                parent=self.root,
+            )
+            return
+
+        self.profile_path_var.set(str(chosen_path))
+        self._profile_tooltip.text = f"{chosen_path}\nProfile: {icc_info.description} (/N={icc_info.num_components})"
+        self.status_var.set(f"Selected OutputIntent profile: {icc_info.description}")
+
+    def on_browse_ghostscript(self) -> None:
+        if self._is_generating:
+            return
+
+        current_val = self.ghostscript_path_var.get().strip()
+        gs_root = Path(r"C:\Program Files\gs")
+        prog_files = Path(r"C:\Program Files")
+        if current_val and Path(current_val).parent.is_dir():
+            init_dir = str(Path(current_val).parent)
+        elif GHOSTSCRIPT_PATH.parent.is_dir():
+            init_dir = str(GHOSTSCRIPT_PATH.parent)
+        elif gs_root.is_dir():
+            init_dir = str(gs_root)
+        elif prog_files.is_dir():
+            init_dir = str(prog_files)
+        else:
+            init_dir = str(Path.cwd())
+
+        chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="Select Ghostscript Executable",
+            initialdir=init_dir,
+            filetypes=[
+                ("Windows Executable", "*.exe"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+
+        chosen_path = Path(chosen)
+        self.ghostscript_path_var.set(str(chosen_path))
+        self._ghostscript_tooltip.text = str(chosen_path)
+        self.status_var.set(f"Selected Ghostscript executable: {chosen_path.name}")
+
+    # --------------------------------------------------------------------------
+    # Background Thread PDF/X-4 Batch Creation
+    # --------------------------------------------------------------------------
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        btn_state = "normal" if enabled else "disabled"
+        combo_state = "readonly" if enabled else "disabled"
+
+        self.load_btn.configure(state=btn_state)
+        self.clear_btn.configure(state=btn_state)
+        self.browse_profile_btn.configure(state=btn_state)
+        self.browse_ghostscript_btn.configure(state=btn_state)
+        self.bpc_checkbutton.configure(state=btn_state)
+        self.create_pdfs_btn.configure(state=btn_state)
+
+        self.country_combo.configure(state=combo_state)
+        self.layout_combo.configure(state=combo_state)
+        self.resolution_combo.configure(state=combo_state)
+        self.rendering_intent_combo.configure(state=combo_state)
+        if self._has_printers:
+            self.printer_combo.configure(state=combo_state)
+        else:
+            self.printer_combo.configure(state="disabled")
+
+    def on_create_pdfs(self) -> None:
+        if self._is_generating or self._is_loading_thumbnails:
+            return
+
+        if not self.slot_paths:
+            messagebox.showwarning(
+                "No Images Loaded",
+                "Please load at least one calendar image (month01..month13) before creating PDFs.",
+                parent=self.root,
+            )
+            return
+
+        if REQUIRE_ALL_13_SLOTS and len(self.slot_paths) < 13:
+            missing = [f"{s:02d} ({SLOT_ENGLISH_LABELS[s]})" for s in range(1, 14) if s not in self.slot_paths]
+            messagebox.showwarning(
+                "Missing Calendar Slots",
+                "All 13 slots are required before creating PDFs.\n\nMissing:\n  • " + "\n  • ".join(missing),
+                parent=self.root,
+            )
+            return
+
+        raw_profile = self.profile_path_var.get().strip()
+        if not raw_profile:
+            messagebox.showwarning(
+                "Printer Colour Profile Required",
+                "Please select a Printer Colour Profile (.icc / .icm) before creating PDFs.",
+                parent=self.root,
+            )
+            return
+
+        profile_path = Path(raw_profile)
+        location = self.country_var.get()
+        self.calendar_year = determine_target_calendar_year()
+        self.year_display_var.set(str(self.calendar_year))
+
+        try:
+            srgb_icc, output_icc = validate_environment_and_profiles(
+                output_profile_path=profile_path,
+                location=location,
+                calendar_year=self.calendar_year,
+            )
+            font_sizing = register_font_and_compute_sizing()
+        except Exception as exc:
+            messagebox.showerror(
+                "Configuration Preflight Error",
+                str(exc),
+                parent=self.root,
+            )
+            return
+
+        ordered_jobs = sorted(self.slot_paths.items(), key=lambda kv: kv[0])
+
+        self._is_generating = True
+        self._cancel_event.clear()
+        self._set_controls_enabled(False)
+        self.progressbar.configure(maximum=float(len(ordered_jobs)), value=0.0)
+        self.status_var.set(f"Starting PDF/X-4 generation for {len(ordered_jobs)} sheet(s)…")
+
+        self._worker_thread = threading.Thread(
+            target=self._run_batch_worker,
+            kwargs={
+                "jobs": ordered_jobs,
+                "calendar_year": self.calendar_year,
+                "location": location,
+                "srgb_icc": srgb_icc,
+                "output_icc": output_icc,
+                "font_sizing": font_sizing,
+            },
+            daemon=True,
+        )
+        self._worker_thread.start()
+        self.root.after(40, self._poll_worker_queue)
+
+    def _run_batch_worker(
+        self,
+        *,
+        jobs: list[tuple[int, Path]],
+        calendar_year: int,
+        location: str,
+        srgb_icc: ICCProfileInfo,
+        output_icc: ICCProfileInfo,
+        font_sizing: FontSizing,
+    ) -> None:
+        total = len(jobs)
+        completed: list[GeneratedSheetResult] = []
+
+        try:
+            for idx, (slot, image_path) in enumerate(jobs, start=1):
+                if self._cancel_event.is_set():
+                    self._worker_queue.put(("cancelled", completed))
+                    return
+
+                slot_en = SLOT_ENGLISH_LABELS[slot]
+                status_msg = f"Generating {slot_en} {calendar_year} ({idx}/{total})…"
+                self._worker_queue.put(("progress", float(idx - 1), status_msg))
+
+                result = generate_calendar_sheet_pdf(
+                    slot=slot,
+                    source_image_path=image_path,
+                    calendar_year=calendar_year,
+                    location=location,
+                    srgb_icc=srgb_icc,
+                    output_icc=output_icc,
+                    font_sizing=font_sizing,
+                )
+                completed.append(result)
+                self._worker_queue.put(("progress", float(idx), status_msg))
+
+            self._worker_queue.put(("done", completed, output_icc.description))
+        except Exception as exc:
+            LOGGER.error("Batch PDF/X-4 generation failed: %s", exc)
+            self._worker_queue.put(("error", str(exc), completed))
+
+    def _poll_worker_queue(self) -> None:
+        finished = False
+        while True:
+            try:
+                msg = self._worker_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            kind = msg[0]
+            if kind == "progress":
+                completed_val, status_text = msg[1], msg[2]
+                self.progressbar.configure(value=float(completed_val))
+                self.status_var.set(str(status_text))
+
+            elif kind == "done":
+                results: list[GeneratedSheetResult] = msg[1]  # type: ignore[assignment]
+                output_desc = str(msg[2])
+                self._finish_generation_state()
+                self.progressbar.configure(value=float(len(results)))
+                self.status_var.set(
+                    f"Completed {len(results)} PDF/X-4:2010 sheet(s) — all self-audits PASSED."
+                )
+                self._show_completion_dialog(results, output_desc)
+                finished = True
+
+            elif kind == "cancelled":
+                partial: list[GeneratedSheetResult] = msg[1]  # type: ignore[assignment]
+                self._finish_generation_state()
+                self.status_var.set(f"Cancelled after {len(partial)} sheet(s).")
+                finished = True
+
+            elif kind == "error":
+                err_text = str(msg[1])
+                partial_results: list[GeneratedSheetResult] = msg[2]  # type: ignore[assignment]
+                self._finish_generation_state()
+                self.status_var.set("PDF generation aborted due to an error.")
+                prefix = (
+                    f"Completed {len(partial_results)} sheet(s) before error.\n\n"
+                    if partial_results
+                    else ""
+                )
+                messagebox.showerror(
+                    "PDF/X-4 Generation Error",
+                    f"{prefix}{err_text}",
+                    parent=self.root,
+                )
+                finished = True
+
+        if self._is_generating and not finished:
+            self.root.after(40, self._poll_worker_queue)
+
+    def _finish_generation_state(self) -> None:
+        self._is_generating = False
+        self._set_controls_enabled(True)
+
+    def _show_completion_dialog(
+        self,
+        results: list[GeneratedSheetResult],
+        output_profile_desc: str,
+    ) -> None:
+        lines = [
+            f"Generated and verified {len(results)} PDF/X-4:2010 sheet(s) for {self.calendar_year}:",
+            f"OutputIntent: {output_profile_desc}",
+            "",
+        ]
+        for res in results:
+            lines.append(
+                f"• {res.slot_label} ({res.source_format} {res.bits_per_component}-bit, "
+                f"{res.source_icc_description}) → {res.output_pdf_path.name}"
+            )
+        out_dirs = sorted({str(r.output_pdf_path.parent) for r in results})
+        lines.append("")
+        lines.append("Output folder(s):")
+        for d in out_dirs:
+            lines.append(f"  {d}")
+
+        messagebox.showinfo(
+            "PDF/X-4 Generation Complete",
+            "\n".join(lines),
+            parent=self.root,
+        )
+
+    def _on_close_requested(self) -> None:
+        self._thumb_generation_id += 1
+        self._is_loading_thumbnails = False
+        if self._is_generating:
+            confirm = messagebox.askyesno(
+                "Generation in Progress",
+                "PDF generation is still running.\n\nStop after the current sheet and close Photo Calendar?",
+                parent=self.root,
+            )
+            if not confirm:
+                return
+            self._cancel_event.set()
+        self.root.destroy()
+
+
+# ==============================================================================
+# Application Entry Point
+# ==============================================================================
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s: %(message)s",
+    )
+    configure_windows_high_dpi_and_appid()
+    root = tk.Tk()
+    if "--smoke-test" in sys.argv[1:]:
+        root.withdraw()
+        PhotoCalendarApp(root)
+        root.update()
+        root.after(60, root.destroy)
+    else:
+        PhotoCalendarApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,19 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & uv local artifacts
+.venv/
+venv/
+ENV/
+
+# Local OS / editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Temporary or local test outputs
+*.tmp
+*.tmp.pdf
