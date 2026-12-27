@@ -5,7 +5,7 @@ A single-file Windows 11 High-DPI desktop application for generating strictly co
 ## Features
 
 - **Strict PDF/X-4:2010 & ICC Color Management:**
-  - Preserves each input photograph's embedded 3-channel RGB ICC profile (e.g., Adobe RGB 1998, ProPhoto RGB, sRGB) with `/Perceptual` rendering intent.
+  - Preserves each input photograph's embedded 3-channel RGB ICC profile (e.g., Adobe RGB 1998, ProPhoto RGB, sRGB) with the user-selected `/RelativeColorimetric` or `/Perceptual` rendering intent.
   - Paints the semi-transparent bottom overlay bar (`/ca 0.5`) and exact-millimeter `Calibri` typography in `/ICCBased` sRGB with `/RelativeColorimetric` intent—zero bare `DeviceRGB`, `DeviceGray`, or `DeviceCMYK` operators.
   - Defines an explicit Page `/Group` (`/S /Transparency`, `/CS [/ICCBased sRGB]`, `/I true`), embeds the selected printer ICC profile in `/Catalog /OutputIntents` (`/S /GTS_PDFX`), and writes synchronized Document Info (`/Trapped /False`) and uncompressed UTF-8 XMP metadata.
   - Runs a built-in 6-point `pikepdf` PDF/X-4 + SHA-256 bit-exact payload self-audit in memory before writing each `.pdf`.
@@ -16,7 +16,7 @@ A single-file Windows 11 High-DPI desktop application for generating strictly co
   - Positions every month and day token by exact glyph advance widths and millimeter gaps (no space characters, no font auto-shrinking), highlighting Sundays and Bavarian fixed/movable bank holidays.
   - Cover sheet (`month13`) centers the 4-digit target calendar year inside the bottom overlay bar.
 - **Ghostscript PDF Diagnosis & 48-Bit LZW TIFF Rasterization:**
-  - Automatically runs a Ghostscript diagnostic pass (`-sDEVICE=nullpage -dPDFINFO`) followed by 48-bit LZW TIFF rasterization (`-sDEVICE=tiff48nc -sCompression=lzw -dUsePDFX3Profile=0 -dBlackPtComp=1`) at the user-selected printer resolution (`-r300`..`-r720`), recording all console output to `ghostscript.log` in the temporary output folder.
+  - Automatically runs a Ghostscript diagnostic pass (`-sDEVICE=nullpage -dPDFINFO`) followed by 48-bit LZW TIFF rasterization (`-sDEVICE=tiff48nc -sCompression=lzw -dUsePDFX3Profile=0`) at the user-selected printer resolution (`-r300`..`-r720`) and black point compensation (`-dBlackPtComp=1` / `-dBlackPtComp=0`), recording all console output to `ghostscript.log` in the temporary output folder.
 - **Windows 11 High-DPI Tkinter GUI:**
   - Per-Monitor v2 DPI scaling, embedded SVG application icon (`resvg-py`), progressive background-decoded 13-slot `3:2` thumbnail grid, Windows printer discovery (`pywin32`), and threaded non-blocking PDF generation & Ghostscript rasterization.
 

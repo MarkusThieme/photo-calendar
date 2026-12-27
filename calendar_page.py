@@ -18,8 +18,9 @@ RGB JPEG and 8/16-bit TIFF photographs:
   - Lossless JPEG (/DCTDecode, 8-bit) and lossless 8/16-bit RGB TIFF (/FlateDecode,
     big-endian 16-bit) embedding without pixel resampling or color conversion.
   - Per-object ICC rendering intents: source photograph with embedded ICC profile
-    and /Perceptual intent; semi-transparent bottom bar (/ca 0.5) and exact-mm
-    Calibri typography in /ICCBased sRGB with /RelativeColorimetric intent.
+    and user-selected /RelativeColorimetric or /Perceptual intent; semi-transparent
+    bottom bar (/ca 0.5) and exact-mm Calibri typography in /ICCBased sRGB with
+    /RelativeColorimetric intent.
   - Page /Group transparency blending space, printer /OutputIntents (/S /GTS_PDFX),
     synchronized Document Info + uncompressed UTF-8 XMP metadata, and a 6-point
     pikepdf PDF/X-4 self-audit on every generated PDF.
@@ -1127,6 +1128,23 @@ def build_reportlab_overlay_pdf(
 # Strict ICC Color Management & PDF/X-4 Finalization (pikepdf)
 # ==============================================================================
 
+IMAGE_RENDERING_INTENT_MAP: dict[str, pikepdf.Name] = {
+    "Relative": pikepdf.Name.RelativeColorimetric,
+    "Perceptual": pikepdf.Name.Perceptual,
+}
+
+
+def resolve_image_rendering_intent(intent_option: str) -> pikepdf.Name:
+    """Map a GUI image rendering intent option ('Relative' or 'Perceptual') to a PDF Name."""
+    normalized = intent_option.strip()
+    if normalized in IMAGE_RENDERING_INTENT_MAP:
+        return IMAGE_RENDERING_INTENT_MAP[normalized]
+    raise ValueError(
+        f"Unsupported Rendering Intent (images) {intent_option!r} "
+        f"(expected one of {IMAGE_RENDERING_INTENT_OPTIONS})."
+    )
+
+
 def _dec(value: float) -> Decimal:
     """Convert float to clean fixed-precision Decimal for PDF dictionaries and operators."""
     return Decimal(f"{value:.6f}")
@@ -1157,6 +1175,130 @@ def _font_has_embedded_stream(font_obj: pikepdf.Object) -> bool:
                     return True
 
     return False
+
+
+_CMAP_MAX_ENTRIES_PER_BLOCK = 100
+_CMAP_BLOCK_HEADER_RE = re.compile(
+    r"^(\s*)(\d+)\s+(beginbfchar|beginbfrange|begincodespacerange)\s*$"
+)
+
+
+def _normalize_tounicode_cmap_bytes(
+    raw_cmap: bytes,
+    max_entries_per_block: int = _CMAP_MAX_ENTRIES_PER_BLOCK,
+) -> bytes:
+    """Split ToUnicode CMap blocks (>100 entries) into ISO 32000-1 / Adobe #5411 compliant <=100 chunks.
+
+    ReportLab's TrueType subsetter writes all 128 subset slots into a single '128 beginbfchar'
+    section, violating the PDF/Adobe CMap limit of 100 entries per beginbfchar/beginbfrange block
+    and triggering Ghostscript's 'A CMap has too many code maps.' warning.
+    """
+    text = raw_cmap.decode("latin-1")
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    idx = 0
+    changed = False
+
+    while idx < len(lines):
+        match = _CMAP_BLOCK_HEADER_RE.match(lines[idx])
+        if match is None:
+            out_lines.append(lines[idx])
+            idx += 1
+            continue
+
+        indent, declared_count_str, begin_kw = match.groups()
+        end_kw = begin_kw.replace("begin", "end", 1)
+        idx += 1
+        entries: list[str] = []
+        found_end = False
+
+        while idx < len(lines):
+            stripped = lines[idx].strip()
+            if stripped == end_kw:
+                found_end = True
+                idx += 1
+                break
+            if stripped:
+                entries.append(lines[idx])
+            idx += 1
+
+        if not found_end:
+            raise ValueError(
+                f"Malformed /ToUnicode CMap stream: '{begin_kw}' without matching '{end_kw}'."
+            )
+
+        if len(entries) <= max_entries_per_block and int(declared_count_str) == len(entries):
+            out_lines.append(f"{indent}{len(entries)} {begin_kw}")
+            out_lines.extend(entries)
+            out_lines.append(f"{indent}{end_kw}")
+        else:
+            changed = True
+            for start in range(0, len(entries), max_entries_per_block):
+                chunk = entries[start : start + max_entries_per_block]
+                out_lines.append(f"{indent}{len(chunk)} {begin_kw}")
+                out_lines.extend(chunk)
+                out_lines.append(f"{indent}{end_kw}")
+
+    if not changed:
+        return raw_cmap
+
+    trailing_newline = "\n" if text.endswith(("\n", "\r")) else ""
+    return ("\n".join(out_lines) + trailing_newline).encode("latin-1")
+
+
+def _assert_valid_tounicode_cmap(raw_cmap: bytes, font_label: str) -> None:
+    """Assert that every beginbfchar/beginbfrange/begincodespacerange block has <= 100 entries."""
+    lines = raw_cmap.decode("latin-1").splitlines()
+    idx = 0
+    while idx < len(lines):
+        match = _CMAP_BLOCK_HEADER_RE.match(lines[idx])
+        if match is None:
+            idx += 1
+            continue
+
+        _, declared_count_str, begin_kw = match.groups()
+        declared_count = int(declared_count_str)
+        assert declared_count <= _CMAP_MAX_ENTRIES_PER_BLOCK, (
+            f"Font {font_label} /ToUnicode CMap '{begin_kw}' declares {declared_count} entries "
+            f"(PDF specification allows at most {_CMAP_MAX_ENTRIES_PER_BLOCK})."
+        )
+        end_kw = begin_kw.replace("begin", "end", 1)
+        idx += 1
+        actual_count = 0
+        found_end = False
+        while idx < len(lines):
+            stripped = lines[idx].strip()
+            if stripped == end_kw:
+                found_end = True
+                idx += 1
+                break
+            if stripped:
+                actual_count += 1
+            idx += 1
+        assert found_end, f"Font {font_label} /ToUnicode CMap '{begin_kw}' missing '{end_kw}'."
+        assert actual_count == declared_count, (
+            f"Font {font_label} /ToUnicode CMap '{begin_kw}' declares {declared_count} entries, "
+            f"but contains {actual_count}."
+        )
+
+
+def _normalize_font_tounicode_cmaps(pdf: pikepdf.Pdf, resources: pikepdf.Dictionary) -> None:
+    """Normalize /ToUnicode CMap streams on all fonts in Resources to <= 100 entries per block."""
+    if "/Font" in resources:
+        fonts_dict = resources["/Font"]
+        for font_key in list(fonts_dict.keys()):
+            font_obj = fonts_dict[font_key]
+            if "/ToUnicode" in font_obj:
+                raw_cmap = font_obj["/ToUnicode"].read_bytes()
+                fixed_cmap = _normalize_tounicode_cmap_bytes(raw_cmap)
+                if fixed_cmap != raw_cmap:
+                    font_obj[pikepdf.Name.ToUnicode] = pdf.make_stream(fixed_cmap)
+
+    if "/XObject" in resources:
+        for xobj_key in list(resources["/XObject"].keys()):
+            xobj = resources["/XObject"][xobj_key]
+            if xobj.get("/Subtype") == pikepdf.Name.Form and "/Resources" in xobj:
+                _normalize_font_tounicode_cmaps(pdf, xobj["/Resources"])
 
 
 def _clean_unembedded_fonts_in_resources(resources: pikepdf.Dictionary) -> set[str]:
@@ -1363,6 +1505,7 @@ def assemble_pdfx4_document(
     trim_inset_pt: float,
     document_title: str,
     seed_tag: str,
+    image_rendering_intent: pikepdf.Name = pikepdf.Name.RelativeColorimetric,
 ) -> bytes:
     """Assemble a strictly compliant PDF/X-4:2010 sheet in memory and return its PDF bytes."""
     with pikepdf.open(io.BytesIO(overlay_pdf_bytes)) as pdf:
@@ -1407,7 +1550,7 @@ def assemble_pdfx4_document(
         img_xobj[pikepdf.Name.Height] = input_image.height_px
         img_xobj[pikepdf.Name.BitsPerComponent] = input_image.bits_per_component
         img_xobj[pikepdf.Name.ColorSpace] = img_cs_array
-        img_xobj[pikepdf.Name.Intent] = pikepdf.Name.Perceptual
+        img_xobj[pikepdf.Name.Intent] = image_rendering_intent
 
         # 4. Page Resources: ColorSpace, XObject, ExtGState, and Font Hygiene
         resources = page.get("/Resources", pikepdf.Dictionary())
@@ -1436,6 +1579,7 @@ def assemble_pdfx4_document(
         removed_fonts = _clean_unembedded_fonts_in_resources(resources)
         if not resources.get("/Font") or len(resources["/Font"]) == 0:
             raise RuntimeError("No embedded fonts remain in Page /Resources /Font after cleanup.")
+        _normalize_font_tounicode_cmaps(pdf, resources)
 
         # 5. Center-cropped ("Cover") Image placement + rewritten /CS_sRGB overlay content stream
         scale = max(page_w_pt / input_image.width_px, page_h_pt / input_image.height_px)
@@ -1449,7 +1593,7 @@ def assemble_pdfx4_document(
             ([Decimal(0), Decimal(0), _dec(page_w_pt), _dec(page_h_pt)], pikepdf.Operator("re")),
             ([], pikepdf.Operator("W")),
             ([], pikepdf.Operator("n")),
-            ([pikepdf.Name.Perceptual], pikepdf.Operator("ri")),
+            ([image_rendering_intent], pikepdf.Operator("ri")),
             (
                 [_dec(draw_w), Decimal(0), Decimal(0), _dec(draw_h), _dec(x_off), _dec(y_off)],
                 pikepdf.Operator("cm"),
@@ -1549,6 +1693,8 @@ def assemble_pdfx4_document(
 def self_audit_pdfx4(
     pdf_source: Path | bytes | io.BytesIO,
     expected_image: ValidatedInputImage,
+    *,
+    expected_image_intent: pikepdf.Name = pikepdf.Name.RelativeColorimetric,
 ) -> None:
     """Open pdf_source (in-memory bytes/BytesIO or Path) with pikepdf and assert PDF/X-4 compliance."""
     stream_or_path: Path | io.BytesIO = (
@@ -1583,7 +1729,7 @@ def self_audit_pdfx4(
             and group_cs[0] == pikepdf.Name.ICCBased
         ), "Page /Group /CS must be an [/ICCBased <stream>] color space."
 
-        # 3. Every font in /Resources /Font is embedded
+        # 3. Every font in /Resources /Font is embedded and has spec-compliant /ToUnicode CMap blocks
         resources = page.get("/Resources")
         assert resources is not None and "/Font" in resources, "Page /Resources /Font is missing."
         fonts = resources["/Font"]
@@ -1592,15 +1738,22 @@ def self_audit_pdfx4(
             assert _font_has_embedded_stream(font_obj), (
                 f"Font {font_name} ({font_obj.get('/BaseFont')}) is not embedded!"
             )
+            if "/ToUnicode" in font_obj:
+                _assert_valid_tounicode_cmap(
+                    font_obj["/ToUnicode"].read_bytes(),
+                    f"{font_name} ({font_obj.get('/BaseFont')})",
+                )
 
-        # 4. Image XObject has /ICCBased /ColorSpace, /Intent /Perceptual, and bit-exact lossless payload
+        # 4. Image XObject has /ICCBased /ColorSpace, expected /Intent, and bit-exact lossless payload
         assert "/XObject" in resources and "/Im0" in resources["/XObject"], "Image XObject /Im0 missing."
         im0 = resources["/XObject"]["/Im0"]
         im0_cs = im0.get("/ColorSpace")
         assert (
             im0_cs is not None and len(im0_cs) == 2 and im0_cs[0] == pikepdf.Name.ICCBased
         ), "Image XObject /ColorSpace must be [/ICCBased <stream>]."
-        assert im0.get("/Intent") == pikepdf.Name.Perceptual, "Image XObject /Intent must be /Perceptual."
+        assert im0.get("/Intent") == expected_image_intent, (
+            f"Image XObject /Intent must be {expected_image_intent}; found {im0.get('/Intent')!r}."
+        )
         assert im0.get("/Filter") == expected_image.pdf_filter, (
             f"Expected Image XObject /Filter {expected_image.pdf_filter}, got {im0.get('/Filter')}."
         )
@@ -1662,8 +1815,9 @@ def self_audit_pdfx4(
             elif operator == pikepdf.Operator("ri") and operands:
                 active_ri = str(operands[0])
             elif operator == pikepdf.Operator("Do") and operands and str(operands[0]) == "/Im0":
-                assert active_ri == "/Perceptual", (
-                    f"Image /Im0 Do painted with rendering intent {active_ri!r} instead of /Perceptual."
+                assert active_ri == str(expected_image_intent), (
+                    f"Image /Im0 Do painted with rendering intent {active_ri!r} "
+                    f"instead of {str(expected_image_intent)!r}."
                 )
             elif operator in fill_or_text_ops:
                 assert active_fill_cs == "/CS_sRGB", (
@@ -1729,9 +1883,11 @@ def generate_calendar_sheet_pdf(
     srgb_icc: ICCProfileInfo,
     output_icc: ICCProfileInfo,
     font_sizing: FontSizing | None = None,
+    image_rendering_intent: str = DEFAULT_IMAGE_RENDERING_INTENT,
 ) -> GeneratedSheetResult:
     """Generate and self-audit a single PDF/X-4 calendar sheet (slot 1..12 or cover 13)."""
     resolved_sizing = register_font_and_compute_sizing() if font_sizing is None else font_sizing
+    resolved_image_intent = resolve_image_rendering_intent(image_rendering_intent)
 
     page_w_pt = MEDIABOX_WIDTH_MM * PT_PER_MM
     page_h_pt = MEDIABOX_HEIGHT_MM * PT_PER_MM
@@ -1772,9 +1928,10 @@ def generate_calendar_sheet_pdf(
         page_h_pt=page_h_pt,
         trim_inset_pt=trim_inset_pt,
         document_title=doc_title,
-        seed_tag=f"{calendar_year}-slot{slot:02d}|{location}",
+        seed_tag=f"{calendar_year}-slot{slot:02d}|{location}|{resolved_image_intent}",
+        image_rendering_intent=resolved_image_intent,
     )
-    self_audit_pdfx4(pdf_bytes, validated_image)
+    self_audit_pdfx4(pdf_bytes, validated_image, expected_image_intent=resolved_image_intent)
 
     if output_pdf_path is not None:
         target_pdf_path = output_pdf_path
@@ -1794,7 +1951,7 @@ def generate_calendar_sheet_pdf(
             f"application (such as a PDF viewer). Please close it and try again."
         ) from exc
 
-    self_audit_pdfx4(target_pdf_path, validated_image)
+    self_audit_pdfx4(target_pdf_path, validated_image, expected_image_intent=resolved_image_intent)
 
     side_margin_mm = (MEDIABOX_WIDTH_MM - layout.total_width_mm) / 2.0
     return GeneratedSheetResult(
@@ -1851,10 +2008,13 @@ def build_ghostscript_rasterize_args(
     pdf_path: Path,
     output_tiff_path: Path,
     resolution_dpi: int,
+    *,
+    black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION,
 ) -> list[str]:
     """Build Ghostscript command-line arguments for 48-bit LZW TIFF rasterization."""
     # Escape literal '%' as '%%' because Ghostscript parses -sOutputFile as a printf format string
     gs_safe_output_tif = str(output_tiff_path).replace("%", "%%")
+    bpc_arg = "-dBlackPtComp=1" if black_point_compensation else "-dBlackPtComp=0"
     return [
         str(ghostscript_path),
         "-dBATCH",
@@ -1865,7 +2025,7 @@ def build_ghostscript_rasterize_args(
         "-dTextAlphaBits=1",
         "-dGraphicsAlphaBits=1",
         "-dUsePDFX3Profile=0",
-        "-dBlackPtComp=1",
+        bpc_arg,
         f"-sOutputFile={gs_safe_output_tif}",
         "-f",
         str(pdf_path),
@@ -1901,6 +2061,19 @@ def _append_ghostscript_log_entry(
         fp.write(entry)
 
 
+def _decode_console_bytes(raw_bytes: bytes) -> str:
+    """Decode Ghostscript console output line-by-line as UTF-8 with Windows-1252 fallback."""
+    if not raw_bytes:
+        return ""
+    decoded_lines: list[str] = []
+    for raw_line in raw_bytes.splitlines(keepends=True):
+        try:
+            decoded_lines.append(raw_line.decode("utf-8"))
+        except UnicodeDecodeError:
+            decoded_lines.append(raw_line.decode("cp1252", errors="replace"))
+    return "".join(decoded_lines)
+
+
 def _invoke_ghostscript_command(
     command: list[str],
     *,
@@ -1916,20 +2089,17 @@ def _invoke_ghostscript_command(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         creationflags=creation_flags,
     )
 
     if cancel_event is None:
-        output, _ = proc.communicate()
-        return proc.returncode, output or ""
+        raw_output, _ = proc.communicate()
+        return proc.returncode, _decode_console_bytes(raw_output or b"")
 
     while True:
         try:
-            output, _ = proc.communicate(timeout=0.2)
-            return proc.returncode, output or ""
+            raw_output, _ = proc.communicate(timeout=0.2)
+            return proc.returncode, _decode_console_bytes(raw_output or b"")
         except subprocess.TimeoutExpired:
             if cancel_event.is_set():
                 proc.kill()
@@ -1942,6 +2112,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     ghostscript_path: Path,
     pdf_path: Path,
     resolution_dpi: int,
+    black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION,
     output_tiff_path: Path | None = None,
     log_path: Path | None = None,
     cancel_event: threading.Event | None = None,
@@ -1990,6 +2161,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
         pdf_path=pdf_path,
         output_tiff_path=resolved_tiff_path,
         resolution_dpi=resolution_dpi,
+        black_point_compensation=black_point_compensation,
     )
     try:
         raster_rc, raster_out = _invoke_ghostscript_command(raster_cmd, cancel_event=cancel_event)
@@ -2632,7 +2804,7 @@ class PhotoCalendarApp:
         )
         self.browse_profile_btn.grid(row=0, column=1, sticky=tk.E)
 
-        # Row 4: Rendering Intent (images) & Black Point Compensation (GUI state only for now)
+        # Row 4: Rendering Intent (images) & Black Point Compensation
         ttk.Label(cfg_frame, text="Rendering Intent (images):").grid(
             row=4, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
@@ -3170,6 +3342,8 @@ class PhotoCalendarApp:
             return
 
         location = self.country_var.get()
+        image_rendering_intent = self.image_rendering_intent_var.get()
+        black_point_compensation = bool(self.black_point_compensation_var.get())
         self.calendar_year = determine_target_calendar_year()
         self.year_display_var.set(str(self.calendar_year))
 
@@ -3179,6 +3353,7 @@ class PhotoCalendarApp:
                     f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
                 )
             resolution_dpi = parse_printer_resolution_dpi(self.resolution_var.get())
+            resolve_image_rendering_intent(image_rendering_intent)
             srgb_icc, output_icc = validate_environment_and_profiles(
                 output_profile_path=profile_path,
                 location=location,
@@ -3214,6 +3389,8 @@ class PhotoCalendarApp:
                 "font_sizing": font_sizing,
                 "ghostscript_path": ghostscript_path,
                 "resolution_dpi": resolution_dpi,
+                "image_rendering_intent": image_rendering_intent,
+                "black_point_compensation": black_point_compensation,
             },
             daemon=True,
         )
@@ -3231,6 +3408,8 @@ class PhotoCalendarApp:
         font_sizing: FontSizing,
         ghostscript_path: Path,
         resolution_dpi: int,
+        image_rendering_intent: str,
+        black_point_compensation: bool,
     ) -> None:
         total = len(jobs)
         completed: list[GeneratedSheetResult] = []
@@ -3261,6 +3440,7 @@ class PhotoCalendarApp:
                     srgb_icc=srgb_icc,
                     output_icc=output_icc,
                     font_sizing=font_sizing,
+                    image_rendering_intent=image_rendering_intent,
                 )
 
                 def _report_gs_stage(
@@ -3286,6 +3466,7 @@ class PhotoCalendarApp:
                     ghostscript_path=ghostscript_path,
                     pdf_path=pdf_result.output_pdf_path,
                     resolution_dpi=resolution_dpi,
+                    black_point_compensation=black_point_compensation,
                     cancel_event=self._cancel_event,
                     on_stage=_report_gs_stage,
                 )
