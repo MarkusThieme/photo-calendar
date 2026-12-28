@@ -1,29 +1,33 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "reportlab",
-#     "pikepdf",
-#     "pillow",
-#     "tifffile",
-#     "imagecodecs",
-#     "pywin32",
-#     "resvg-py",
+#     "numpy>=1.26",
+#     "reportlab>=4.0",
+#     "pikepdf>=9.0",
+#     "pillow>=10.0",
+#     "tifffile>=2024.1.0",
+#     "imagecodecs>=2024.1.0",
+#     "resvg-py>=0.1",
 # ]
 # ///
-"""Photo Calendar — Phase 2 Single-File Windows 11 Tkinter GUI & PDF/X-4:2010 Generator.
+"""Photo Calendar — Windows 11 High-DPI GUI, PDF/X-4:2010 Generator, Rasterizer & GDI Printer.
 
 Generates strictly color-managed, single-page PDF/X-4:2010 (ISO 15930-7) calendar
 sheets (months 01..12 plus cover sheet month 13) on Windows 11 from tagged 3-channel
-RGB JPEG and 8/16-bit TIFF photographs:
+RGB JPEG and 8/16-bit TIFF photographs, rasterizes them with Ghostscript, and prints
+them via Windows Win32 GDI:
   - Lossless JPEG (/DCTDecode, 8-bit) and lossless 8/16-bit RGB TIFF (/FlateDecode,
     big-endian 16-bit) embedding without pixel resampling or color conversion.
   - Per-object ICC rendering intents: source photograph with embedded ICC profile
     and user-selected /RelativeColorimetric or /Perceptual intent; semi-transparent
     bottom bar (/ca 0.5) and exact-mm Calibri typography in /ICCBased sRGB with
     /RelativeColorimetric intent.
-  - Page /Group transparency blending space, printer /OutputIntents (/S /GTS_PDFX),
-    synchronized Document Info + uncompressed UTF-8 XMP metadata, and a 6-point
-    pikepdf PDF/X-4 self-audit on every generated PDF.
+  - Page /Group transparency blending space, 3-channel RGB printer /OutputIntents
+    (/S /GTS_PDFX), synchronized Document Info + uncompressed UTF-8 XMP metadata,
+    and a 6-point pikepdf PDF/X-4 self-audit on every generated PDF.
+  - Ghostscript PDF diagnosis (-dPDFINFO) and 24-bit (8-bit/channel) LZW TIFF
+    rasterization (-sDEVICE=tiff24nc -dUsePDFX3Profile=0) at the printer's native
+    DPI, followed by centered 1:1 device-pixel banded Win32 GDI printing.
 """
 
 from __future__ import annotations
@@ -64,17 +68,12 @@ from reportlab.pdfgen import canvas
 import resvg_py
 import tifffile
 
-try:
-    import win32print
-except ImportError:  # pragma: no cover - defensive fallback if pywin32 unavailable
-    win32print = None  # type: ignore[assignment]
-
 # ==============================================================================
 # Configuration Constants
 # ==============================================================================
 
 APP_TITLE = "Photo Calendar"
-APP_USER_MODEL_ID = "PhotoCalendar.DesktopApp.Phase2"
+APP_USER_MODEL_ID = "PhotoCalendar.DesktopApp"
 
 
 def _default_config_file_path() -> Path:
@@ -102,17 +101,52 @@ GHOSTSCRIPT_LOG_FILENAME = "ghostscript.log"
 DEFAULT_CALENDAR_LOCATION = "Bavaria, Germany"
 COUNTRY_OPTIONS: tuple[str, ...] = ("Bavaria, Germany",)
 
+# Bleed margin (in mm) programmatically added to nominal layout width and height for actual page size
+PAGE_BLEED_ADDITION_MM = 1.0
+
+
+@dataclass(frozen=True)
+class CalendarLayoutSpec:
+    """Nominal calendar layout dimensions in mm; actual PDF page adds PAGE_BLEED_ADDITION_MM."""
+
+    name: str
+    nominal_width_mm: float
+    nominal_height_mm: float
+
+    @property
+    def page_width_mm(self) -> float:
+        return self.nominal_width_mm + PAGE_BLEED_ADDITION_MM
+
+    @property
+    def page_height_mm(self) -> float:
+        return self.nominal_height_mm + PAGE_BLEED_ADDITION_MM
+
+
 DEFAULT_LAYOUT_NAME = "Landscape 420 mm x 280 mm"
-LAYOUT_OPTIONS: tuple[str, ...] = ("Landscape 420 mm x 280 mm",)
+CALENDAR_LAYOUTS: dict[str, CalendarLayoutSpec] = {
+    "Landscape 420 mm x 280 mm": CalendarLayoutSpec(
+        name="Landscape 420 mm x 280 mm",
+        nominal_width_mm=420.0,
+        nominal_height_mm=280.0,
+    ),
+}
+LAYOUT_OPTIONS: tuple[str, ...] = tuple(CALENDAR_LAYOUTS.keys())
+
+
+def resolve_calendar_layout(layout_name: str) -> CalendarLayoutSpec:
+    """Resolve a GUI layout option name into its CalendarLayoutSpec."""
+    spec = CALENDAR_LAYOUTS.get(layout_name.strip())
+    if spec is None:
+        raise ValueError(
+            f"Unsupported Layout {layout_name!r} (expected one of {LAYOUT_OPTIONS})."
+        )
+    return spec
+
 
 MONTH_NAMES: dict[str, list[str]] = {
     "Bavaria, Germany": [
         "Januar", "Februar", "März", "April", "Mai", "Juni",
         "Juli", "August", "September", "Oktober", "November", "Dezember",
-    ],
-    "English": [
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December",
     ],
 }
 
@@ -137,22 +171,16 @@ SLOT_ENGLISH_LABELS: dict[int, str] = {
 WINDOWS_COLOR_DIR = Path(r"C:\Windows\System32\spool\drivers\color")
 FONT_PATH = Path(r"C:\Windows\Fonts\Calibri.ttf")
 SRGB_PROFILE_PATH = WINDOWS_COLOR_DIR / "sRGB Color Space Profile.icm"
-OUTPUT_PROFILE_PATH = (
-    WINDOWS_COLOR_DIR
-    / "EPSON SC-P800 Series_RC   Premium Satin 260SM_032_2026-12-20_Opt_N.icc"
-)
 
 # Batch requirement toggle
 REQUIRE_ALL_13_SLOTS = False  # [ADJUST IF NEEDED] False requires >= 1 loaded slot; True requires all 13 slots
 
-# Page Geometry (in mm)
-MEDIABOX_WIDTH_MM = 421.0
-MEDIABOX_HEIGHT_MM = 281.0
-TRIM_INSET_MM = 0.0  # [ADJUST IF NEEDED] 0.0 copies MediaBox to TrimBox; set 0.5 for 420x280 mm TrimBox
+# TrimBox inset relative to MediaBox (in mm; actual MediaBox comes from selected Layout + 1.0 mm)
+TRIM_INSET_MM = 0.0  # [ADJUST IF NEEDED] 0.0 copies MediaBox to TrimBox; set 0.5 for nominal TrimBox
 
 # Bottom Overlay Bar & Exact-Millimeter Typography (in mm — NO space characters, NO auto-shrinking)
 RECTANGLE_HEIGHT_MM = 19.0
-HORIZONTAL_MARGIN_MM = 10.0     # Minimum left and right safe margin inside the 421.0 mm bar (401.0 mm usable width)
+HORIZONTAL_MARGIN_MM = 10.0     # Minimum left and right safe margin inside the bottom overlay bar
 TEXT_TARGET_HEIGHT_MM = 4.0     # [ADJUST IF NEEDED] Visible uppercase/digit height in mm (or nominal em size if "em_size")
 TEXT_HEIGHT_MODE = "cap_height" # "cap_height" (physical capital/digit height) or "em_size" (nominal font size)
 MONTH_TO_DAYS_GAP_MM = 12.0     # Exact horizontal gap in mm between month name and day "1"
@@ -208,7 +236,7 @@ APP_ICON_SVG = """\
 PT_PER_MM = 72.0 / 25.4
 MM_PER_PT = 25.4 / 72.0
 FONT_INTERNAL_NAME = "CalendarCalibri"
-CREATOR_APPLICATION = "Photo Calendar (Phase 2 GUI)"
+CREATOR_APPLICATION = "Photo Calendar"
 PRODUCER_APPLICATION = f"pikepdf {pikepdf.__version__}"
 
 LOGGER = logging.getLogger("photo_calendar")
@@ -252,7 +280,6 @@ class FontSizing:
     font_name: str
     font_size_pt: float
     cap_height_pt: float
-    cap_height_per_1000: float
 
 
 @dataclass(frozen=True)
@@ -263,7 +290,6 @@ class LayoutToken:
     srgb: tuple[int, int, int]
     width_pt: float
     gap_after_pt: float
-    is_holiday: bool = False
 
 
 @dataclass(frozen=True)
@@ -331,12 +357,7 @@ class PageFitPlacement:
 class PrintJobResult:
     """Summary of one completed Windows GDI print job."""
 
-    printer_name: str
     job_id: int
-    doc_name: str
-    metrics: PrinterPageMetrics
-    tiff_width_px: int
-    tiff_height_px: int
     placement: PageFitPlacement
     status: str = "SUCCESS"
 
@@ -345,17 +366,11 @@ class PrintJobResult:
 class GeneratedSheetResult:
     """Summary of one generated and self-audited PDF/X-4 calendar sheet (and raster/print results)."""
 
-    slot: int
     slot_label: str
-    source_image_path: Path
     output_pdf_path: Path
     source_format: str
     bits_per_component: int
-    width_px: int
-    height_px: int
     source_icc_description: str
-    row_width_mm: float
-    side_margin_mm: float
     output_tiff_path: Path | None = None
     ghostscript_log_path: Path | None = None
     print_result: PrintJobResult | None = None
@@ -510,10 +525,9 @@ def _is_placeholder_or_empty(value: str, placeholder: str) -> bool:
 def load_app_config(config_path: Path = CONFIG_FILE_PATH) -> AppConfig:
     """Load GUI settings from config.json if it exists; otherwise return first-run defaults."""
     defaults = AppConfig()
-    if not config_path.is_file():
-        return defaults
-
     try:
+        if not config_path.is_file():
+            return defaults
         raw_data = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(raw_data, dict):
             raise ValueError("Root JSON value must be an object.")
@@ -665,6 +679,8 @@ def is_sunday_or_bankholiday(d: datetime.date) -> bool:
 # Windows Printer Enumeration, DEVMODEW Configuration, & GDI Printing
 # ==============================================================================
 
+_PRINTER_ENUM_LOCAL = 0x00000002
+_PRINTER_ENUM_CONNECTIONS = 0x00000004
 _DM_OUT_BUFFER = 0x0002
 _DM_IN_PROMPT = 0x0004
 _DM_IN_BUFFER = 0x0008
@@ -722,6 +738,16 @@ class _BITMAPINFOHEADER(ctypes.Structure):
         ("biYPelsPerMeter", wintypes.LONG),
         ("biClrUsed", wintypes.DWORD),
         ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _PRINTER_INFO_4W(ctypes.Structure):
+    """Win32 PRINTER_INFO_4W structure for fast registry-backed local & connection enumeration."""
+
+    _fields_ = [
+        ("pPrinterName", wintypes.LPWSTR),
+        ("pServerName", wintypes.LPWSTR),
+        ("Attributes", wintypes.DWORD),
     ]
 
 
@@ -786,11 +812,28 @@ def _extract_dpi_from_devmode_head(head: _DEVMODEW_HEAD) -> PrinterDpi | None:
     return None
 
 
+_WINSPOOL_GDI32_CACHE: tuple[ctypes.WinDLL, ctypes.WinDLL] | None = None
+
+
 def _get_winspool_and_gdi32() -> tuple[ctypes.WinDLL, ctypes.WinDLL]:
+    global _WINSPOOL_GDI32_CACHE
+    if _WINSPOOL_GDI32_CACHE is not None:
+        return _WINSPOOL_GDI32_CACHE
+
     if sys.platform != "win32":
         raise RuntimeError("Windows printer configuration requires Windows (win32).")
 
     winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+    winspool.EnumPrintersW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    winspool.EnumPrintersW.restype = wintypes.BOOL
     winspool.OpenPrinterW.argtypes = [
         wintypes.LPCWSTR,
         ctypes.POINTER(wintypes.HANDLE),
@@ -849,7 +892,8 @@ def _get_winspool_and_gdi32() -> tuple[ctypes.WinDLL, ctypes.WinDLL]:
         wintypes.DWORD,
     ]
     gdi32.StretchDIBits.restype = ctypes.c_int
-    return winspool, gdi32
+    _WINSPOOL_GDI32_CACHE = (winspool, gdi32)
+    return _WINSPOOL_GDI32_CACHE
 
 
 def _read_printer_page_metrics_from_dc(
@@ -967,6 +1011,7 @@ def query_printer_page_metrics_and_settings(
     """Validate DEVMODEW, open a GDI Printer DC, and return (PrinterPageMetrics, devmode_bytes, PrinterDriverSettings)."""
     winspool, gdi32 = _get_winspool_and_gdi32()
     h_printer = wintypes.HANDLE()
+    ctypes.set_last_error(0)
     if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
         err = ctypes.get_last_error()
         raise RuntimeError(
@@ -981,6 +1026,7 @@ def query_printer_page_metrics_and_settings(
         winspool.ClosePrinter(h_printer)
 
     dev_buf = ctypes.create_string_buffer(validated_bytes, len(validated_bytes))
+    ctypes.set_last_error(0)
     hdc = gdi32.CreateDCW("WINSPOOL", printer_name, None, dev_buf)
     if not hdc:
         err = ctypes.get_last_error()
@@ -1060,7 +1106,6 @@ def print_tiff_to_windows_printer(
     calendar_year: int,
     log_path: Path | None = None,
     cancel_event: threading.Event | None = None,
-    output_file_override: Path | None = None,
 ) -> PrintJobResult:
     """Print an 8-bit/channel RGB TIFF in a dedicated Windows GDI print job with 1:1 banded blitting."""
     resolved_log_path = (
@@ -1085,6 +1130,7 @@ def print_tiff_to_windows_printer(
 
     _winspool, gdi32 = _get_winspool_and_gdi32()
     dev_buf = ctypes.create_string_buffer(devmode_bytes, len(devmode_bytes))
+    ctypes.set_last_error(0)
     hdc = gdi32.CreateDCW("WINSPOOL", printer_name, None, dev_buf)
     if not hdc:
         err = ctypes.get_last_error()
@@ -1134,6 +1180,7 @@ def print_tiff_to_windows_printer(
             )
 
         # Disable Windows ICM because Ghostscript already converted to the printer's ICC profile
+        ctypes.set_last_error(0)
         icm_rc = int(gdi32.SetICMMode(hdc, _GDI_ICM_OFF))
         if icm_rc == 0:
             LOGGER.warning(
@@ -1145,10 +1192,11 @@ def print_tiff_to_windows_printer(
         doc_info = _DOCINFOW(
             cbSize=ctypes.sizeof(_DOCINFOW),
             lpszDocName=doc_name,
-            lpszOutput=str(output_file_override) if output_file_override is not None else None,
+            lpszOutput=None,
             lpszDatatype=None,
             fwType=0,
         )
+        ctypes.set_last_error(0)
         raw_job_id = int(gdi32.StartDocW(hdc, ctypes.byref(doc_info)))
         if raw_job_id <= 0:
             err = ctypes.get_last_error()
@@ -1159,6 +1207,7 @@ def print_tiff_to_windows_printer(
         job_id = raw_job_id
         doc_started = True
 
+        ctypes.set_last_error(0)
         sp_rc = int(gdi32.StartPage(hdc))
         if sp_rc <= 0:
             err = ctypes.get_last_error()
@@ -1201,6 +1250,7 @@ def print_tiff_to_windows_printer(
                 biClrImportant=0,
             )
 
+            ctypes.set_last_error(0)
             copied = int(
                 gdi32.StretchDIBits(
                     hdc,
@@ -1228,6 +1278,7 @@ def print_tiff_to_windows_printer(
         if cancel_event is not None and cancel_event.is_set():
             raise PrintCancelledError()
 
+        ctypes.set_last_error(0)
         ep_rc = int(gdi32.EndPage(hdc))
         if ep_rc <= 0:
             err = ctypes.get_last_error()
@@ -1236,6 +1287,7 @@ def print_tiff_to_windows_printer(
                 f"(rc={ep_rc}, Win32 error {err})."
             )
 
+        ctypes.set_last_error(0)
         ed_rc = int(gdi32.EndDoc(hdc))
         if ed_rc <= 0:
             err = ctypes.get_last_error()
@@ -1301,12 +1353,7 @@ def print_tiff_to_windows_printer(
     )
 
     return PrintJobResult(
-        printer_name=printer_name,
         job_id=job_id,
-        doc_name=doc_name,
-        metrics=metrics,
-        tiff_width_px=tiff_w_px,
-        tiff_height_px=tiff_h_px,
         placement=placement,
         status="SUCCESS",
     )
@@ -1376,6 +1423,7 @@ def _validate_or_default_devmode_bytes(
     saved_devmode_bytes: bytes | None,
 ) -> tuple[bytes, int]:
     """Validate saved_devmode_bytes through the printer driver, or obtain default DEVMODEW bytes."""
+    ctypes.set_last_error(0)
     cb_needed = int(winspool.DocumentPropertiesW(None, h_printer, printer_name, None, None, 0))
     if cb_needed < 72:
         err = ctypes.get_last_error()
@@ -1410,6 +1458,7 @@ def _validate_or_default_devmode_bytes(
             )
 
     out_buf = ctypes.create_string_buffer(cb_needed)
+    ctypes.set_last_error(0)
     rc = int(
         winspool.DocumentPropertiesW(
             None,
@@ -1429,31 +1478,6 @@ def _validate_or_default_devmode_bytes(
     return out_buf.raw, cb_needed
 
 
-def query_printer_dpi_and_settings(
-    printer_name: str,
-    saved_devmode_bytes: bytes | None = None,
-) -> tuple[PrinterDpi, PrinterDriverSettings]:
-    """Query active horizontal & vertical DPI and validated DEVMODE settings from a Windows printer."""
-    winspool, gdi32 = _get_winspool_and_gdi32()
-    h_printer = wintypes.HANDLE()
-    if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
-        err = ctypes.get_last_error()
-        raise RuntimeError(
-            f"Could not open Windows printer '{printer_name}' (Win32 error {err})."
-        )
-
-    try:
-        validated_bytes, _cb = _validate_or_default_devmode_bytes(
-            winspool, h_printer, printer_name, saved_devmode_bytes
-        )
-    finally:
-        winspool.ClosePrinter(h_printer)
-
-    dpi = _query_dpi_from_printer_dc_or_devmode(gdi32, printer_name, validated_bytes)
-    settings = _build_printer_driver_settings(validated_bytes, dpi)
-    return dpi, settings
-
-
 def printer_settings_interactive(
     parent_hwnd: int | None,
     printer_name: str,
@@ -1462,6 +1486,7 @@ def printer_settings_interactive(
     """Open the native Windows Printing Preferences dialog and return updated settings (or None on Cancel)."""
     winspool, gdi32 = _get_winspool_and_gdi32()
     h_printer = wintypes.HANDLE()
+    ctypes.set_last_error(0)
     if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
         err = ctypes.get_last_error()
         raise RuntimeError(
@@ -1474,6 +1499,7 @@ def printer_settings_interactive(
         )
         in_buf = ctypes.create_string_buffer(base_bytes, cb_needed)
         out_buf = ctypes.create_string_buffer(cb_needed)
+        ctypes.set_last_error(0)
         rc = int(
             winspool.DocumentPropertiesW(
                 parent_hwnd or None,
@@ -1508,34 +1534,49 @@ def printer_settings_interactive(
     return settings, dpi
 
 
-def enumerate_windows_printers() -> tuple[list[str], str | None]:
-    """Enumerate installed local and network Windows printers and detect the default printer."""
-    if win32print is None:
-        return [], None
+def enumerate_windows_printers() -> list[str]:
+    """Enumerate installed local and network Windows printers via winspool.EnumPrintersW."""
+    if sys.platform != "win32":
+        return []
 
     printers: list[str] = []
     seen: set[str] = set()
-    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+    flags = _PRINTER_ENUM_LOCAL | _PRINTER_ENUM_CONNECTIONS
 
     try:
-        entries = win32print.EnumPrinters(flags, None, 2)
-        for entry in entries:
-            name = str(entry.get("pPrinterName", "")).strip()
-            if name and name not in seen:
-                printers.append(name)
-                seen.add(name)
+        winspool, _gdi32 = _get_winspool_and_gdi32()
+        cb_needed = wintypes.DWORD(0)
+        c_returned = wintypes.DWORD(0)
+        winspool.EnumPrintersW(
+            flags, None, 4, None, 0, ctypes.byref(cb_needed), ctypes.byref(c_returned)
+        )
+        if cb_needed.value > 0:
+            buf = ctypes.create_string_buffer(cb_needed.value)
+            ctypes.set_last_error(0)
+            ok = winspool.EnumPrintersW(
+                flags,
+                None,
+                4,
+                buf,
+                cb_needed.value,
+                ctypes.byref(cb_needed),
+                ctypes.byref(c_returned),
+            )
+            if not ok:
+                raise OSError(
+                    f"EnumPrintersW failed (Win32 error {ctypes.get_last_error()})."
+                )
+            info_array = ctypes.cast(buf, ctypes.POINTER(_PRINTER_INFO_4W))
+            for idx in range(int(c_returned.value)):
+                raw_name = info_array[idx].pPrinterName
+                name = str(raw_name).strip() if raw_name else ""
+                if name and name not in seen:
+                    printers.append(name)
+                    seen.add(name)
     except Exception as exc:
-        LOGGER.warning("Could not enumerate Windows printers via win32print: %s", exc)
+        LOGGER.warning("Could not enumerate Windows printers via winspool.drv: %s", exc)
 
-    default_printer: str | None = None
-    try:
-        candidate = str(win32print.GetDefaultPrinter()).strip()
-        if candidate:
-            default_printer = candidate
-    except Exception:
-        default_printer = None
-
-    return printers, default_printer
+    return printers
 
 
 # ==============================================================================
@@ -1887,8 +1928,15 @@ def validate_environment_and_profiles(
     output_profile_path: Path,
     location: str,
     calendar_year: int,
+    layout_spec: CalendarLayoutSpec | None = None,
 ) -> tuple[ICCProfileInfo, ICCProfileInfo]:
-    """Validate system font, sRGB profile, selected output printer profile, and geometry constants."""
+    """Validate system font, sRGB profile, 3-channel RGB printer profile, and layout geometry."""
+    resolved_layout = (
+        resolve_calendar_layout(DEFAULT_LAYOUT_NAME) if layout_spec is None else layout_spec
+    )
+    page_w_mm = resolved_layout.page_width_mm
+    page_h_mm = resolved_layout.page_height_mm
+
     if not FONT_PATH.is_file():
         raise FileNotFoundError(f"Required TrueType font FONT_PATH does not exist: {FONT_PATH}")
     if not SRGB_PROFILE_PATH.is_file():
@@ -1903,29 +1951,28 @@ def validate_environment_and_profiles(
     if not isinstance(calendar_year, int) or not (1583 <= calendar_year <= 9999):
         raise ValueError(f"Invalid Gregorian calendar year: {calendar_year!r}.")
 
-    if location != "Bavaria, Germany":
-        LOGGER.warning(
-            "Country / Region is '%s', but bank holiday highlighting currently uses Bavarian rules.",
-            location,
-        )
-
-    if MEDIABOX_WIDTH_MM <= 0 or MEDIABOX_HEIGHT_MM <= 0:
+    if resolved_layout.nominal_width_mm <= 0 or resolved_layout.nominal_height_mm <= 0:
         raise ValueError(
-            f"MediaBox dimensions must be positive; got {MEDIABOX_WIDTH_MM} x {MEDIABOX_HEIGHT_MM} mm."
+            f"Layout dimensions must be positive; got "
+            f"{resolved_layout.nominal_width_mm} x {resolved_layout.nominal_height_mm} mm."
         )
-    if TRIM_INSET_MM < 0 or (2.0 * TRIM_INSET_MM) >= min(MEDIABOX_WIDTH_MM, MEDIABOX_HEIGHT_MM):
+    if page_w_mm <= 0 or page_h_mm <= 0:
+        raise ValueError(
+            f"MediaBox dimensions must be positive; got {page_w_mm} x {page_h_mm} mm."
+        )
+    if TRIM_INSET_MM < 0 or (2.0 * TRIM_INSET_MM) >= min(page_w_mm, page_h_mm):
         raise ValueError(
             f"TRIM_INSET_MM={TRIM_INSET_MM} mm is invalid for MediaBox "
-            f"{MEDIABOX_WIDTH_MM} x {MEDIABOX_HEIGHT_MM} mm."
+            f"{page_w_mm} x {page_h_mm} mm."
         )
-    if RECTANGLE_HEIGHT_MM <= 0 or RECTANGLE_HEIGHT_MM > MEDIABOX_HEIGHT_MM:
+    if RECTANGLE_HEIGHT_MM <= 0 or RECTANGLE_HEIGHT_MM > page_h_mm:
         raise ValueError(
-            f"RECTANGLE_HEIGHT_MM={RECTANGLE_HEIGHT_MM} mm must be within (0, {MEDIABOX_HEIGHT_MM}]."
+            f"RECTANGLE_HEIGHT_MM={RECTANGLE_HEIGHT_MM} mm must be within (0, {page_h_mm}]."
         )
-    if HORIZONTAL_MARGIN_MM < 0 or (2.0 * HORIZONTAL_MARGIN_MM) >= MEDIABOX_WIDTH_MM:
+    if HORIZONTAL_MARGIN_MM < 0 or (2.0 * HORIZONTAL_MARGIN_MM) >= page_w_mm:
         raise ValueError(
             f"HORIZONTAL_MARGIN_MM={HORIZONTAL_MARGIN_MM} mm leaves no usable width inside "
-            f"MEDIABOX_WIDTH_MM={MEDIABOX_WIDTH_MM} mm."
+            f"page_width_mm={page_w_mm} mm."
         )
     if TEXT_TARGET_HEIGHT_MM <= 0:
         raise ValueError(f"TEXT_TARGET_HEIGHT_MM must be positive; got {TEXT_TARGET_HEIGHT_MM}.")
@@ -1941,11 +1988,17 @@ def validate_environment_and_profiles(
     _validate_srgb_tuple("HOLIDAY_TEXT_SRGB", HOLIDAY_TEXT_SRGB)
 
     srgb_icc = inspect_icc_profile(SRGB_PROFILE_PATH.read_bytes(), SRGB_PROFILE_PATH.stem)
-    if srgb_icc.num_components != 3:
+    if srgb_icc.num_components != 3 or srgb_icc.color_space_sig != "RGB ":
         raise ValueError(
             f"SRGB_PROFILE_PATH must be a 3-channel RGB ICC profile; found /N={srgb_icc.num_components}."
         )
     output_icc = inspect_icc_profile(output_profile_path.read_bytes(), output_profile_path.stem)
+    if output_icc.num_components != 3 or output_icc.color_space_sig != "RGB ":
+        raise ValueError(
+            f"Printer Colour Profile '{output_icc.description}' must be a 3-channel RGB ICC profile "
+            f"for 24-bit RGB rasterization and Windows GDI printing "
+            f"(found {output_icc.color_space_sig.strip()!r}, /N={output_icc.num_components})."
+        )
     return srgb_icc, output_icc
 
 
@@ -1991,7 +2044,6 @@ def register_font_and_compute_sizing() -> FontSizing:
         font_name=FONT_INTERNAL_NAME,
         font_size_pt=font_size_pt,
         cap_height_pt=cap_height_pt,
-        cap_height_per_1000=cap_height_per_1000,
     )
 
 
@@ -2027,7 +2079,6 @@ def build_month_layout(
             srgb=NORMAL_TEXT_SRGB,
             width_pt=month_width_pt,
             gap_after_pt=month_gap_pt,
-            is_holiday=False,
         )
     )
 
@@ -2043,7 +2094,6 @@ def build_month_layout(
                 srgb=HOLIDAY_TEXT_SRGB if holiday else NORMAL_TEXT_SRGB,
                 width_pt=day_width_pt,
                 gap_after_pt=gap_pt,
-                is_holiday=holiday,
             )
         )
 
@@ -2077,7 +2127,6 @@ def build_cover_layout(
         srgb=NORMAL_TEXT_SRGB,
         width_pt=year_width_pt,
         gap_after_pt=0.0,
-        is_holiday=False,
     )
     return SheetLayout(
         year=year,
@@ -2934,13 +2983,17 @@ def generate_calendar_sheet_pdf(
     output_icc: ICCProfileInfo,
     font_sizing: FontSizing | None = None,
     image_rendering_intent: str = DEFAULT_IMAGE_RENDERING_INTENT,
+    layout_spec: CalendarLayoutSpec | None = None,
 ) -> GeneratedSheetResult:
     """Generate and self-audit a single PDF/X-4 calendar sheet (slot 1..12 or cover 13)."""
     resolved_sizing = register_font_and_compute_sizing() if font_sizing is None else font_sizing
     resolved_image_intent = resolve_image_rendering_intent(image_rendering_intent)
+    resolved_layout = (
+        resolve_calendar_layout(DEFAULT_LAYOUT_NAME) if layout_spec is None else layout_spec
+    )
 
-    page_w_pt = MEDIABOX_WIDTH_MM * PT_PER_MM
-    page_h_pt = MEDIABOX_HEIGHT_MM * PT_PER_MM
+    page_w_pt = resolved_layout.page_width_mm * PT_PER_MM
+    page_h_pt = resolved_layout.page_height_mm * PT_PER_MM
     trim_inset_pt = TRIM_INSET_MM * PT_PER_MM
     rect_h_pt = RECTANGLE_HEIGHT_MM * PT_PER_MM
     usable_width_pt = page_w_pt - 2.0 * (HORIZONTAL_MARGIN_MM * PT_PER_MM)
@@ -2978,7 +3031,10 @@ def generate_calendar_sheet_pdf(
         page_h_pt=page_h_pt,
         trim_inset_pt=trim_inset_pt,
         document_title=doc_title,
-        seed_tag=f"{calendar_year}-slot{slot:02d}|{location}|{resolved_image_intent}",
+        seed_tag=(
+            f"{calendar_year}-slot{slot:02d}|{location}|"
+            f"{resolved_layout.name}|{resolved_image_intent}"
+        ),
         image_rendering_intent=resolved_image_intent,
     )
     self_audit_pdfx4(pdf_bytes, validated_image, expected_image_intent=resolved_image_intent)
@@ -3003,19 +3059,12 @@ def generate_calendar_sheet_pdf(
 
     self_audit_pdfx4(target_pdf_path, validated_image, expected_image_intent=resolved_image_intent)
 
-    side_margin_mm = (MEDIABOX_WIDTH_MM - layout.total_width_mm) / 2.0
     return GeneratedSheetResult(
-        slot=slot,
         slot_label=SLOT_ENGLISH_LABELS[slot],
-        source_image_path=source_image_path,
         output_pdf_path=target_pdf_path,
         source_format=validated_image.source_format,
         bits_per_component=validated_image.bits_per_component,
-        width_px=validated_image.width_px,
-        height_px=validated_image.height_px,
         source_icc_description=validated_image.icc_info.description,
-        row_width_mm=layout.total_width_mm,
-        side_margin_mm=side_margin_mm,
     )
 
 
@@ -3139,19 +3188,30 @@ def _invoke_ghostscript_command(
         creationflags=creation_flags,
     )
 
-    if cancel_event is None:
-        raw_output, _ = proc.communicate()
-        return proc.returncode, _decode_console_bytes(raw_output or b"")
-
-    while True:
-        try:
-            raw_output, _ = proc.communicate(timeout=0.2)
+    try:
+        if cancel_event is None:
+            raw_output, _ = proc.communicate()
             return proc.returncode, _decode_console_bytes(raw_output or b"")
-        except subprocess.TimeoutExpired:
-            if cancel_event.is_set():
+
+        while True:
+            try:
+                raw_output, _ = proc.communicate(timeout=0.2)
+                return proc.returncode, _decode_console_bytes(raw_output or b"")
+            except subprocess.TimeoutExpired:
+                if cancel_event.is_set():
+                    proc.kill()
+                    proc.communicate()
+                    raise GhostscriptCancelledError() from None
+    finally:
+        if proc.poll() is None:
+            try:
                 proc.kill()
+            except OSError:
+                pass
+            try:
                 proc.communicate()
-                raise GhostscriptCancelledError() from None
+            except Exception:
+                pass
 
 
 def diagnose_and_rasterize_pdf_with_ghostscript(
@@ -3416,8 +3476,11 @@ def get_window_dpi(root: tk.Misc) -> float:
     """Query the physical monitor DPI for the Tk root window on Windows 11."""
     if sys.platform == "win32":
         try:
-            hwnd = root.winfo_id()
-            dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd))
+            user32 = ctypes.WinDLL("user32.dll", use_last_error=True)
+            user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+            user32.GetDpiForWindow.restype = wintypes.UINT
+            hwnd = int(root.winfo_id())
+            dpi = int(user32.GetDpiForWindow(hwnd))
             if dpi >= 72:
                 return float(dpi)
         except Exception:
@@ -3622,7 +3685,7 @@ class SlotThumbnailCard(ttk.Frame):
 # ==============================================================================
 
 class PhotoCalendarApp:
-    """Single-window Windows 11 High-DPI Photo Calendar PDF/X-4 generator GUI."""
+    """Single-window Windows 11 High-DPI Photo Calendar PDF/X-4, Ghostscript & GDI printer GUI."""
 
     def __init__(
         self,
@@ -3706,6 +3769,7 @@ class PhotoCalendarApp:
         self._build_ui()
         self._populate_printers(loaded_cfg.printer)
         self._refresh_printer_settings_summary()
+        self._refresh_path_tooltips()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
 
@@ -3767,6 +3831,11 @@ class PhotoCalendarApp:
             background="#F1F5F9",
             foreground="#334155",
             font=("Segoe UI", 9),
+        )
+        style.configure(
+            "PrinterMeta.TLabel",
+            foreground="#475569",
+            font=("Segoe UI", 8),
         )
         style.configure(
             "Primary.TButton",
@@ -3908,15 +3977,14 @@ class PhotoCalendarApp:
             printer_cfg_row,
             text="Printer Settings",
             style="Toolbar.TButton",
-            command=self.pn_printer_settings,
+            command=self.on_printer_settings,
         )
         self.printer_settings_btn.pack(side=tk.LEFT)
 
         self.printer_summary_label = ttk.Label(
             printer_cfg_row,
             textvariable=self.printer_summary_var,
-            foreground="#475569",
-            font=("Segoe UI", 8),
+            style="PrinterMeta.TLabel",
         )
         self.printer_summary_label.pack(side=tk.LEFT, padx=(self._px(10), 0))
 
@@ -4030,7 +4098,7 @@ class PhotoCalendarApp:
         self.root.minsize(req_w, req_h)
 
     def _populate_printers(self, initial_printer: str = PLACEHOLDER_PRINTER) -> None:
-        printers, _default_printer = enumerate_windows_printers()
+        printers = enumerate_windows_printers()
         has_saved_printer = not _is_placeholder_or_empty(initial_printer, PLACEHOLDER_PRINTER)
 
         values = list(printers)
@@ -4078,17 +4146,38 @@ class PhotoCalendarApp:
     def _on_printer_selected(self, _event: tk.Event[tk.Misc] | None = None) -> None:
         self._refresh_printer_settings_summary()
 
+    def _refresh_path_tooltips(self) -> None:
+        profile_path = self._get_selected_profile_path()
+        if profile_path is None:
+            self._profile_tooltip.text = ""
+        elif profile_path.is_file():
+            try:
+                icc_info = inspect_icc_profile(profile_path.read_bytes(), profile_path.stem)
+                self._profile_tooltip.text = (
+                    f"{profile_path}\nProfile: {icc_info.description} (/N={icc_info.num_components})"
+                )
+            except Exception:
+                self._profile_tooltip.text = str(profile_path)
+        else:
+            self._profile_tooltip.text = str(profile_path)
+
+        gs_path = self._get_selected_ghostscript_path()
+        self._ghostscript_tooltip.text = str(gs_path) if gs_path is not None else ""
+
     def _get_toplevel_hwnd(self) -> int | None:
         if sys.platform != "win32":
             return None
         try:
+            user32 = ctypes.WinDLL("user32.dll", use_last_error=True)
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
             hwnd = int(self.root.winfo_id())
-            parent_hwnd = int(ctypes.windll.user32.GetParent(hwnd))
-            return parent_hwnd if parent_hwnd != 0 else hwnd
+            parent_hwnd = user32.GetParent(hwnd)
+            return int(parent_hwnd) if parent_hwnd else hwnd
         except Exception:
             return None
 
-    def pn_printer_settings(self) -> None:
+    def on_printer_settings(self) -> None:
         if self._is_generating or self._is_loading_thumbnails:
             return
 
@@ -4096,7 +4185,7 @@ class PhotoCalendarApp:
         if printer_name is None:
             messagebox.showwarning(
                 "Printer Required",
-                "Please select a Printer before clicking Configure Printer.",
+                "Please select a Printer before clicking Printer Settings.",
                 parent=self.root,
             )
             return
@@ -4196,7 +4285,13 @@ class PhotoCalendarApp:
         if self._is_generating or self._is_loading_thumbnails:
             return
 
-        init_dir = str(self._last_image_dir) if self._last_image_dir and self._last_image_dir.is_dir() else None
+        pictures_dir = Path.home() / "Pictures"
+        if self._last_image_dir and self._last_image_dir.is_dir():
+            init_dir: str | None = str(self._last_image_dir)
+        elif pictures_dir.is_dir():
+            init_dir = str(pictures_dir)
+        else:
+            init_dir = str(Path.home())
         selected = filedialog.askopenfilenames(
             parent=self.root,
             title="Select Calendar Images (month01..month13)",
@@ -4465,10 +4560,17 @@ class PhotoCalendarApp:
         chosen_path = Path(chosen)
         try:
             icc_info = inspect_icc_profile(chosen_path.read_bytes(), chosen_path.stem)
+            if icc_info.num_components != 3 or icc_info.color_space_sig != "RGB ":
+                raise ValueError(
+                    f"Printer Colour Profile '{icc_info.description}' must be a 3-channel RGB ICC "
+                    f"profile for 24-bit RGB rasterization and Windows GDI printing "
+                    f"(found {icc_info.color_space_sig.strip()!r}, /N={icc_info.num_components})."
+                )
         except Exception as exc:
             messagebox.showerror(
                 "Invalid ICC Colour Profile",
-                f"The selected file is not a valid ICC colour profile:\n\n{chosen_path}\n\n{exc}",
+                f"The selected file is not a valid 3-channel RGB ICC colour profile:\n\n"
+                f"{chosen_path}\n\n{exc}",
                 parent=self.root,
             )
             return
@@ -4513,7 +4615,7 @@ class PhotoCalendarApp:
         self.status_var.set(f"Selected Ghostscript executable: {chosen_path.name}")
 
     # --------------------------------------------------------------------------
-    # Background Thread PDF/X-4 Batch Creation
+    # Background Thread PDF/X-4 Generation, Ghostscript Rasterization & GDI Print
     # --------------------------------------------------------------------------
 
     def _set_controls_enabled(self, enabled: bool) -> None:
@@ -4544,7 +4646,7 @@ class PhotoCalendarApp:
         if not self.slot_paths:
             messagebox.showwarning(
                 "No Images Loaded",
-                "Please load at least one calendar image (month01..month13) before creating PDF files and rasterizing.",
+                "Please load at least one calendar image (month01..month13) before creating PDFs, rasterizing, and printing.",
                 parent=self.root,
             )
             return
@@ -4553,7 +4655,7 @@ class PhotoCalendarApp:
             missing = [f"{s:02d} ({SLOT_ENGLISH_LABELS[s]})" for s in range(1, 14) if s not in self.slot_paths]
             messagebox.showwarning(
                 "Missing Calendar Slots",
-                "All 13 slots are required before creating PDF files and rasterizing.\n\nMissing:\n  • "
+                "All 13 slots are required before creating PDFs, rasterizing, and printing.\n\nMissing:\n  • "
                 + "\n  • ".join(missing),
                 parent=self.root,
             )
@@ -4563,7 +4665,7 @@ class PhotoCalendarApp:
         if printer_name is None:
             messagebox.showwarning(
                 "Printer Required",
-                "Please select a Printer so its resolution (DPI) can be queried before creating PDF files and rasterizing.",
+                "Please select a Printer before creating PDFs, rasterizing, and printing.",
                 parent=self.root,
             )
             return
@@ -4572,7 +4674,7 @@ class PhotoCalendarApp:
         if profile_path is None:
             messagebox.showwarning(
                 "Printer Colour Profile Required",
-                "Please select a Printer Colour Profile (.icc / .icm) before creating PDF files and rasterizing.",
+                "Please select a Printer Colour Profile (.icc / .icm) before creating PDFs, rasterizing, and printing.",
                 parent=self.root,
             )
             return
@@ -4581,12 +4683,13 @@ class PhotoCalendarApp:
         if ghostscript_path is None:
             messagebox.showwarning(
                 "Ghostscript Path Required",
-                "Please select a Ghostscript executable (e.g. gswin64c.exe) before creating PDF files and rasterizing.",
+                "Please select a Ghostscript executable (e.g. gswin64c.exe) before creating PDFs, rasterizing, and printing.",
                 parent=self.root,
             )
             return
 
         location = self.country_var.get()
+        layout_name = self.layout_var.get()
         image_rendering_intent = self.image_rendering_intent_var.get()
         black_point_compensation = bool(self.black_point_compensation_var.get())
         self.calendar_year = determine_target_calendar_year()
@@ -4597,11 +4700,13 @@ class PhotoCalendarApp:
                 raise FileNotFoundError(
                     f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
                 )
+            layout_spec = resolve_calendar_layout(layout_name)
             resolve_image_rendering_intent(image_rendering_intent)
             srgb_icc, output_icc = validate_environment_and_profiles(
                 output_profile_path=profile_path,
                 location=location,
                 calendar_year=self.calendar_year,
+                layout_spec=layout_spec,
             )
             font_sizing = register_font_and_compute_sizing()
         except Exception as exc:
@@ -4611,6 +4716,9 @@ class PhotoCalendarApp:
                 parent=self.root,
             )
             return
+
+        if self._persist_config_on_close:
+            self.save_current_config()
 
         saved_printer_entry = self._printer_settings.get(printer_name)
         saved_devmode_bytes = (
@@ -4632,6 +4740,7 @@ class PhotoCalendarApp:
                 "jobs": ordered_jobs,
                 "calendar_year": self.calendar_year,
                 "location": location,
+                "layout_spec": layout_spec,
                 "srgb_icc": srgb_icc,
                 "output_icc": output_icc,
                 "font_sizing": font_sizing,
@@ -4652,6 +4761,7 @@ class PhotoCalendarApp:
         jobs: list[tuple[int, Path]],
         calendar_year: int,
         location: str,
+        layout_spec: CalendarLayoutSpec,
         srgb_icc: ICCProfileInfo,
         output_icc: ICCProfileInfo,
         font_sizing: FontSizing,
@@ -4686,8 +4796,8 @@ class PhotoCalendarApp:
                 refreshed_printer_settings,
             ))
 
-            expected_tiff_w_px = round(MEDIABOX_WIDTH_MM / 25.4 * printer_dpi.xdpi)
-            expected_tiff_h_px = round(MEDIABOX_HEIGHT_MM / 25.4 * printer_dpi.ydpi)
+            expected_tiff_w_px = round(layout_spec.page_width_mm / 25.4 * printer_dpi.xdpi)
+            expected_tiff_h_px = round(layout_spec.page_height_mm / 25.4 * printer_dpi.ydpi)
             check_image_fits_printer_page(
                 page_metrics,
                 expected_tiff_w_px,
@@ -4715,6 +4825,7 @@ class PhotoCalendarApp:
                     output_icc=output_icc,
                     font_sizing=font_sizing,
                     image_rendering_intent=image_rendering_intent,
+                    layout_spec=layout_spec,
                 )
 
                 def _report_gs_stage(
@@ -4808,6 +4919,8 @@ class PhotoCalendarApp:
                 if q_printer_name not in self._printer_settings:
                     self._printer_settings[q_printer_name] = q_settings
                     self._refresh_printer_settings_summary()
+                    if self._persist_config_on_close:
+                        self.save_current_config()
 
             elif kind == "progress":
                 completed_val, status_text = msg[1], msg[2]
@@ -4885,6 +4998,8 @@ class PhotoCalendarApp:
             if not confirm:
                 return
             self._cancel_event.set()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._worker_thread.join(timeout=3.0)
         if self._persist_config_on_close:
             self.save_current_config()
         self.root.destroy()

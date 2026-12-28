@@ -16,11 +16,11 @@ A single-file Windows 11 High-DPI desktop application for generating strictly co
   - Positions every month and day token by exact glyph advance widths and millimeter gaps (no space characters, no font auto-shrinking), highlighting Sundays and Bavarian fixed/movable bank holidays.
   - Cover sheet (`month13`) centers the 4-digit target calendar year inside the bottom overlay bar.
 - **Ghostscript PDF Diagnosis & 24-Bit (8-Bit/Channel) LZW TIFF Rasterization:**
-  - Automatically queries the active horizontal and vertical DPI directly from the selected Windows printer's `DEVMODE` / GDI Device Context (configurable via the native driver **Printer Settings** dialog and persisted in `config.json`), runs a Ghostscript diagnostic pass (`-sDEVICE=nullpage -dPDFINFO`), and rasterizes to 24-bit (8-bit per channel) LZW TIFF (`-sDEVICE=tiff24nc -sCompression=lzw -dUsePDFX3Profile=0`) with the user's black point compensation choice (`-dBlackPtComp=1` / `-dBlackPtComp=0`), logging all console output to `ghostscript.log`.
+  - Automatically queries the active horizontal and vertical DPI directly from the selected Windows printer's `DEVMODE` / GDI Device Context (configurable via the native driver **Printer Settings** dialog and persisted in `%APPDATA%\PhotoCalendar\config.json`), runs a Ghostscript diagnostic pass (`-sDEVICE=nullpage -dPDFINFO`), and rasterizes to 24-bit (8-bit per channel) LZW TIFF (`-sDEVICE=tiff24nc -sCompression=lzw -dUsePDFX3Profile=0`) with the user's black point compensation choice (`-dBlackPtComp=1` / `-dBlackPtComp=0`), logging all console output to `ghostscript.log`.
 - **Direct Windows GDI Photo Printing:**
   - Runs preflight and per-file page-fit checks against the printer's physical page size, printable area, and hardware offsets (auto-selecting `0°` or `90° clockwise` centered placement with `±2` px rounding tolerance), disables Windows ICM (`SetICMMode(ICM_OFF)`), and prints each 24-bit TIFF in its own dedicated GDI job via 1:1 device-pixel banded `StretchDIBits` blitting, logging job IDs, geometry, and status to `ghostscript.log`.
 - **Windows 11 High-DPI Tkinter GUI:**
-  - Per-Monitor v2 DPI scaling, embedded SVG application icon (`resvg-py`), progressive background-decoded 13-slot `3:2` thumbnail grid, Windows printer discovery and persistent `DEVMODE` driver configuration (`pywin32` / `winspool`), and threaded non-blocking PDF generation & Ghostscript rasterization.
+  - Per-Monitor v2 DPI scaling, embedded SVG application icon (`resvg-py`), progressive background-decoded 13-slot `3:2` thumbnail grid, Windows printer discovery and persistent `DEVMODE` driver configuration (`winspool.drv` / `%APPDATA%\PhotoCalendar\config.json`), and threaded non-blocking PDF generation, Ghostscript rasterization, and GDI printing.
 
 ## Requirements
 
@@ -32,17 +32,15 @@ A single-file Windows 11 High-DPI desktop application for generating strictly co
 ```powershell
 uv run calendar_page.py
 ```
-or
 
-Create a desktop shortcut:
-Download the favicon from ```https://github.com/MarkusThieme/photo-calendar/blob/main/favicon.ico```
-Right-click on the Windows desktop and click "New Shortcut".
-
-In the Type the location of the item box, paste the following command:
-
- ```uvw run https://raw.githubusercontent.com/MarkusThieme/photo-calendar/main/calendar_page.py```
-
-Add the downloaded favicon as symbol.
+Or create a Windows desktop shortcut:
+1. Download [`favicon.ico`](https://raw.githubusercontent.com/MarkusThieme/photo-calendar/main/favicon.ico).
+2. Right-click on the Windows desktop and select **New → Shortcut**.
+3. In the **Type the location of the item** box, paste:
+   ```text
+   uvw run https://raw.githubusercontent.com/MarkusThieme/photo-calendar/main/calendar_page.py
+   ```
+4. Assign the downloaded `favicon.ico` as the shortcut icon.
 
 
 

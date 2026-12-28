@@ -14,7 +14,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local machine GUI configuration & temporary test outputs
+# Local GUI configuration (active config lives in %APPDATA%\PhotoCalendar\config.json) & temp files
 config.json
 *.tmp
 *.tmp.pdf
