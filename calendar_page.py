@@ -3998,7 +3998,7 @@ class PhotoCalendarApp:
         self.year_value_label.grid(row=0, column=3, sticky=tk.W, pady=row_pad_y)
 
         # Row 1: Layout
-        ttk.Label(cfg_frame, text="Layout:").grid(
+        ttk.Label(cfg_frame, text="Calendar Layout:").grid(
             row=1, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
         self.layout_combo = ttk.Combobox(
