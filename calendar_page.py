@@ -4085,8 +4085,8 @@ class PhotoCalendarApp:
         )
         self.bpc_checkbutton.grid(row=5, column=2, columnspan=2, sticky=tk.W, pady=row_pad_y)
 
-        # Row 6: Ghostscript path (Read-only path display + Browse…)
-        ttk.Label(cfg_frame, text="Ghostscript path:").grid(
+        # Row 6: Ghostscript Path (Read-only path display + Browse…)
+        ttk.Label(cfg_frame, text="Ghostscript Path:").grid(
             row=6, column=0, sticky=tk.W, padx=lbl_pad_x, pady=row_pad_y
         )
         gs_row = ttk.Frame(cfg_frame)
