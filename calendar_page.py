@@ -55,6 +55,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import tkinter.font as tkfont
+import traceback
+from types import TracebackType
 import uuid
 from xml.sax.saxutils import escape as xml_escape
 import zlib
@@ -95,7 +97,7 @@ IMAGE_RENDERING_INTENT_OPTIONS: tuple[str, ...] = ("Relative", "Perceptual")
 DEFAULT_IMAGE_RENDERING_INTENT = "Relative"
 DEFAULT_BLACK_POINT_COMPENSATION = True
 GHOSTSCRIPT_PATH = Path(r"C:\Program Files\gs\gs10.08.1\bin\gswin64c.exe")
-GHOSTSCRIPT_LOG_FILENAME = "ghostscript.log"
+CALENDAR_LOG_FILENAME = "calendar.log"
 
 # Country / Region & Layout options exposed in the GUI
 DEFAULT_CALENDAR_LOCATION = "Bavaria, Germany"
@@ -212,6 +214,32 @@ JPEG_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg"})
 TIFF_EXTENSIONS: frozenset[str] = frozenset({".tif", ".tiff"})
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = JPEG_EXTENSIONS | TIFF_EXTENSIONS
 
+# Help Dialog Markdown Content
+HELP_MARKDOWN = """\
+# Tips for High-Quality Printing
+
+## Exporting Files from Adobe Photoshop Lightroom
+- Soft-proof your images using your printer's ICC colour profile (**Relative** rendering intent with **Simulate Paper & Ink** / Black Point Compensation is recommended), and select the same profile, intent, and Black Point Compensation in Photo Calendar.
+- Crop images to a **3:2 landscape** aspect ratio so no unexpected cropping occurs, keeping key details clear of the semi-transparent bottom calendar bar (`19 mm` on `420 × 280 mm`, `27 mm` on `600 × 400 mm`).
+- For best quality, export as **ZIP-compressed, 16-bit-per-channel RGB TIFF** in the **ProPhoto RGB** colour space (without transparency/alpha). Tagged 8-bit RGB TIFF and JPEG files are also supported.
+- Filenames must include `month-01` for January, `month-02` for February, …, `month-12` for December, and `month-13` for the cover sheet (`month01` and `month_01` are also accepted).
+
+## Calendar Layout & Trim Bleed
+- The generated and printed image dimensions are **1 mm larger** in both width and height than the nominal layout size (`421 × 281 mm` or `601 × 401 mm`), providing a `0.5 mm` bleed on all four edges for clean trimming without white borders.
+
+## Printer Settings
+- Ensure the configured paper's **printable area** (physical sheet size minus the printer's non-printable hardware margins, typically ~`3 mm` per side) is at least `421 × 281 mm` or `601 × 401 mm`. Disable any driver scaling (*Fit to Page* / borderless expansion).
+- Select the exact **Media Type** and **Print Quality** for which your ICC colour profile was created.
+- **Crucial:** Switch **off** colour management in **Printer Settings** (e.g. *Off — No Color Adjustment* in the Epson driver) to prevent double colour conversion.
+
+## Ghostscript & Output Files
+- Install 64-bit Ghostscript on Windows and select the console executable **`gswin64c.exe`** (typically under `C:\\Program Files\\gs\\gs<version>\\bin\\gswin64c.exe`) — do **not** select `gswin64.exe`.
+- Generated PDF/X-4 files, rasterized TIFFs, and `calendar.log` are saved in a new `temp` (`temp (1)`, `temp (2)`, …) subfolder inside your source image folder.
+
+## Housekeeping
+- Delete the temporary output folder (`temp`, `temp (1)`, …) after you have verified and finished printing to free up disk space.
+"""
+
 # Embedded Application Icon SVG
 APP_ICON_SVG = """\
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
@@ -253,6 +281,122 @@ CREATOR_APPLICATION = "Photo Calendar"
 PRODUCER_APPLICATION = f"pikepdf {pikepdf.__version__}"
 
 LOGGER = logging.getLogger("photo_calendar")
+_CALENDAR_LOG_LOCK = threading.RLock()
+
+
+class CalendarLogHandler(logging.Handler):
+    """Thread-safe silent logging handler that buffers and writes records to calendar.log."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self._pending_entries: list[str] = []
+        self._batch_resolver: Callable[[], list[Path]] | None = None
+        self._recent_log_paths: list[Path] = []
+
+    def _format_record_block(self, record: logging.LogRecord) -> str:
+        dt = datetime.datetime.fromtimestamp(record.created).astimezone()
+        timestamp = dt.strftime("%Y-%m-%d %H:%M:%S %z")
+        msg = self.format(record).replace("\r\n", "\n").rstrip()
+        logger_suffix = (
+            f" ({record.name})"
+            if record.name and record.name != "photo_calendar"
+            else ""
+        )
+        return (
+            f"{'=' * 80}\n"
+            f"[{timestamp}] {record.levelname}{logger_suffix}\n"
+            f"{'-' * 80}\n"
+            f"{msg}\n\n"
+        )
+
+    def bind_batch_resolver(self, resolver: Callable[[], list[Path]]) -> None:
+        with _CALENDAR_LOG_LOCK:
+            self._batch_resolver = resolver
+
+    def unbind_batch_resolver(self) -> None:
+        with _CALENDAR_LOG_LOCK:
+            self._batch_resolver = None
+
+    def record_active_log_path(self, log_path: Path) -> None:
+        with _CALENDAR_LOG_LOCK:
+            if log_path not in self._recent_log_paths:
+                self._recent_log_paths.append(log_path)
+
+    def flush_pending_to_paths_unlocked(self, log_paths: list[Path]) -> None:
+        if not self._pending_entries or not log_paths:
+            return
+        combined = "".join(self._pending_entries)
+        written_any = False
+        for log_path in log_paths:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as fp:
+                    fp.write(combined)
+                if log_path not in self._recent_log_paths:
+                    self._recent_log_paths.append(log_path)
+                written_any = True
+            except OSError:
+                pass
+        if written_any:
+            self._pending_entries.clear()
+
+    def flush_pending_to_existing_recent_logs(self) -> None:
+        """Flush buffered entries on app shutdown only to already-existing temp folders."""
+        with _CALENDAR_LOG_LOCK:
+            if not self._pending_entries or not self._recent_log_paths:
+                return
+            existing = [p for p in self._recent_log_paths if p.parent.is_dir()]
+            if existing:
+                self.flush_pending_to_paths_unlocked(existing)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            block = self._format_record_block(record)
+            with _CALENDAR_LOG_LOCK:
+                if self._batch_resolver is not None:
+                    target_paths = self._batch_resolver()
+                    if target_paths:
+                        self._pending_entries.append(block)
+                        self.flush_pending_to_paths_unlocked(target_paths)
+                        return
+                self._pending_entries.append(block)
+        except Exception:
+            pass
+
+
+CALENDAR_LOG_HANDLER = CalendarLogHandler()
+
+
+def configure_silent_calendar_logging() -> None:
+    """Disable all console logging/warnings and route all log records into CALENDAR_LOG_HANDLER."""
+    root_logger = logging.getLogger()
+    root_logger.handlers = [CALENDAR_LOG_HANDLER]
+    root_logger.setLevel(logging.INFO)
+    LOGGER.handlers.clear()
+    LOGGER.propagate = True
+    LOGGER.setLevel(logging.INFO)
+    logging.lastResort = None
+    logging.captureWarnings(True)
+
+
+def _append_raw_calendar_log_block(log_path: Path, block: str) -> None:
+    """Thread-safely flush any buffered LOGGER records and append a formatted entry to calendar.log."""
+    with _CALENDAR_LOG_LOCK:
+        if CALENDAR_LOG_HANDLER._pending_entries:
+            if CALENDAR_LOG_HANDLER._batch_resolver is not None:
+                targets = CALENDAR_LOG_HANDLER._batch_resolver()
+                if log_path not in targets:
+                    targets = [*targets, log_path]
+            else:
+                targets = [log_path]
+            CALENDAR_LOG_HANDLER.flush_pending_to_paths_unlocked(targets)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fp:
+            fp.write(block)
+        CALENDAR_LOG_HANDLER.record_active_log_path(log_path)
+
+
+configure_silent_calendar_logging()
 
 
 # ==============================================================================
@@ -385,7 +529,7 @@ class GeneratedSheetResult:
     bits_per_component: int
     source_icc_description: str
     output_tiff_path: Path | None = None
-    ghostscript_log_path: Path | None = None
+    calendar_log_path: Path | None = None
     print_result: PrintJobResult | None = None
 
 
@@ -1069,7 +1213,7 @@ def _append_print_log_entry(
     status: str,
     detail: str | None = None,
 ) -> None:
-    """Append a timestamped Windows GDI printing log entry to ghostscript.log."""
+    """Append a timestamped Windows GDI printing log entry to calendar.log."""
     timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
     lines = [
         "=" * 80,
@@ -1106,9 +1250,7 @@ def _append_print_log_entry(
         lines.append(detail.rstrip())
     lines.append("")
 
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as fp:
-        fp.write("\n".join(lines) + "\n")
+    _append_raw_calendar_log_block(log_path, "\n".join(lines) + "\n")
 
 
 def print_tiff_to_windows_printer(
@@ -1122,7 +1264,7 @@ def print_tiff_to_windows_printer(
 ) -> PrintJobResult:
     """Print an 8-bit/channel RGB TIFF in a dedicated Windows GDI print job with 1:1 banded blitting."""
     resolved_log_path = (
-        tiff_path.parent / GHOSTSCRIPT_LOG_FILENAME if log_path is None else log_path
+        tiff_path.parent / CALENDAR_LOG_FILENAME if log_path is None else log_path
     )
     doc_name = f"Photo Calendar {calendar_year} - {tiff_path.name}"
 
@@ -3188,7 +3330,7 @@ def _append_ghostscript_log_entry(
     returncode: int,
     console_output: str,
 ) -> None:
-    """Append one Ghostscript invocation's command, exit status, and console output to ghostscript.log."""
+    """Append one Ghostscript invocation's command, exit status, and console output to calendar.log."""
     timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
     cmd_display = subprocess.list2cmdline(command)
     normalized_output = console_output.replace("\r\n", "\n")
@@ -3204,9 +3346,7 @@ def _append_ghostscript_log_entry(
         f"{normalized_output}"
         f"\n"
     )
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as fp:
-        fp.write(entry)
+    _append_raw_calendar_log_block(log_path, entry)
 
 
 def _decode_console_bytes(raw_bytes: bytes) -> str:
@@ -3277,7 +3417,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     cancel_event: threading.Event | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> tuple[Path, Path]:
-    """Run Ghostscript diagnosis (-dPDFINFO) and 24-bit (8-bit/channel) LZW TIFF rasterization, logging both to ghostscript.log."""
+    """Run Ghostscript diagnosis (-dPDFINFO) and 24-bit (8-bit/channel) LZW TIFF rasterization, logging both to calendar.log."""
     if not ghostscript_path.is_file():
         raise FileNotFoundError(
             f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
@@ -3288,7 +3428,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
 
     resolved_tiff_path = pdf_path.with_suffix(".tiff") if output_tiff_path is None else output_tiff_path
     resolved_log_path = (
-        pdf_path.parent / GHOSTSCRIPT_LOG_FILENAME if log_path is None else log_path
+        pdf_path.parent / CALENDAR_LOG_FILENAME if log_path is None else log_path
     )
 
     # 1. Diagnostic pass (-sDEVICE=nullpage -dPDFINFO)
@@ -3392,7 +3532,7 @@ def format_batch_completion_summary(
         )
     out_dirs = sorted({str(r.output_pdf_path.parent) for r in results})
     lines.append("")
-    lines.append(f"Output folder(s) (includes {GHOSTSCRIPT_LOG_FILENAME}):")
+    lines.append(f"Output folder(s) (includes {CALENDAR_LOG_FILENAME}):")
     for d in out_dirs:
         lines.append(f"  {d}")
     return "\n".join(lines)
@@ -3406,7 +3546,7 @@ def append_batch_completion_summary_to_logs(
     printer_dpi: PrinterDpi,
     printer_name: str | None = None,
 ) -> None:
-    """Append the batch completion summary to ghostscript.log in each output directory."""
+    """Append the batch completion summary to calendar.log in each output directory."""
     if not results:
         return
 
@@ -3427,17 +3567,15 @@ def append_batch_completion_summary_to_logs(
 
     log_paths = sorted(
         {
-            res.ghostscript_log_path
-            if res.ghostscript_log_path is not None
-            else (res.output_pdf_path.parent / GHOSTSCRIPT_LOG_FILENAME)
+            res.calendar_log_path
+            if res.calendar_log_path is not None
+            else (res.output_pdf_path.parent / CALENDAR_LOG_FILENAME)
             for res in results
         },
         key=str,
     )
     for log_path in log_paths:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as fp:
-            fp.write(entry)
+        _append_raw_calendar_log_block(log_path, entry)
 
 
 # ==============================================================================
@@ -3560,6 +3698,114 @@ def render_svg_icon_photoimages(root: tk.Misc) -> list[tk.PhotoImage]:
         )
         photos.append(tk.PhotoImage(master=root, data=png_bytes))
     return photos
+
+
+_MD_INLINE_TOKEN_RE = re.compile(
+    r"\*\*`([^`]+)`\*\*"      # **`bold code`**
+    r"|`\*\*([^*]+)\*\*`"     # `**bold code**`
+    r"|\*\*([^*]+)\*\*"       # **bold**
+    r"|`([^`]+)`"             # `code`
+    r"|\*([^*]+)\*"           # *italic*
+)
+
+
+def render_markdown_into_text_widget(
+    text_widget: tk.Text,
+    markdown_text: str,
+    dpi_scale: float,
+) -> None:
+    """Render a lightweight Markdown subset (#, ##, -, **bold**, *italic*, `code`) into a tk.Text widget."""
+    def _px(base_px: int) -> int:
+        return round(base_px * dpi_scale)
+
+    text_widget.configure(state=tk.NORMAL)
+    text_widget.delete("1.0", tk.END)
+
+    text_widget.tag_configure(
+        "h1",
+        font=("Segoe UI Semibold", 13),
+        foreground="#0F172A",
+        spacing1=_px(2),
+        spacing3=_px(8),
+    )
+    text_widget.tag_configure(
+        "h2",
+        font=("Segoe UI Semibold", 10),
+        foreground="#0F172A",
+        spacing1=_px(10),
+        spacing3=_px(4),
+    )
+    text_widget.tag_configure(
+        "para",
+        font=("Segoe UI", 9),
+        foreground="#1E293B",
+        spacing1=_px(2),
+        spacing2=_px(2),
+        spacing3=_px(4),
+    )
+    text_widget.tag_configure(
+        "bullet",
+        font=("Segoe UI", 9),
+        foreground="#1E293B",
+        lmargin1=_px(6),
+        lmargin2=_px(20),
+        spacing1=_px(2),
+        spacing2=_px(2),
+        spacing3=_px(4),
+    )
+    text_widget.tag_configure("bold", font=("Segoe UI", 9, "bold"), foreground="#0F172A")
+    text_widget.tag_configure("italic", font=("Segoe UI", 9, "italic"))
+    text_widget.tag_configure(
+        "code",
+        font=("Consolas", 9),
+        foreground="#0F172A",
+        background="#F1F5F9",
+    )
+    text_widget.tag_configure(
+        "code_bold",
+        font=("Consolas", 9, "bold"),
+        foreground="#0F172A",
+        background="#E2E8F0",
+    )
+
+    def _insert_inline(content: str, block_tag: str) -> None:
+        pos = 0
+        for match in _MD_INLINE_TOKEN_RE.finditer(content):
+            if match.start() > pos:
+                text_widget.insert(tk.END, content[pos : match.start()], (block_tag,))
+            bold_code_1, bold_code_2, bold_txt, code_txt, italic_txt = match.groups()
+            if bold_code_1 is not None or bold_code_2 is not None:
+                token_str = bold_code_1 if bold_code_1 is not None else bold_code_2
+                text_widget.insert(tk.END, token_str, (block_tag, "code_bold"))
+            elif bold_txt is not None:
+                text_widget.insert(tk.END, bold_txt, (block_tag, "bold"))
+            elif code_txt is not None:
+                text_widget.insert(tk.END, code_txt, (block_tag, "code"))
+            elif italic_txt is not None:
+                text_widget.insert(tk.END, italic_txt, (block_tag, "italic"))
+            pos = match.end()
+        if pos < len(content):
+            text_widget.insert(tk.END, content[pos:], (block_tag,))
+
+    lines = markdown_text.strip().splitlines()
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if idx > 0 and text_widget.index("end-1c") != "1.0":
+            text_widget.insert(tk.END, "\n")
+
+        if stripped.startswith("# "):
+            _insert_inline(stripped[2:].strip(), "h1")
+        elif stripped.startswith("## "):
+            _insert_inline(stripped[3:].strip(), "h2")
+        elif stripped.startswith("- "):
+            text_widget.insert(tk.END, "•  ", ("bullet", "bold"))
+            _insert_inline(stripped[2:].strip(), "bullet")
+        else:
+            _insert_inline(stripped, "para")
+
+    text_widget.configure(state=tk.DISABLED)
 
 
 class HoverTooltip:
@@ -3777,6 +4023,7 @@ class PhotoCalendarApp:
         self._cancel_event = threading.Event()
         self._worker_queue: queue.Queue[tuple[object, ...]] = queue.Queue()
         self._worker_thread: threading.Thread | None = None
+        self._help_window: tk.Toplevel | None = None
 
         # Progressive thumbnail loader state
         self._is_loading_thumbnails: bool = False
@@ -3911,6 +4158,14 @@ class PhotoCalendarApp:
 
         title_lbl = ttk.Label(toolbar, text="Calendar Sheets (Months 01–12 & Cover)", style="HeaderTitle.TLabel")
         title_lbl.pack(side=tk.LEFT)
+
+        self.help_btn = ttk.Button(
+            toolbar,
+            text="Help",
+            style="Toolbar.TButton",
+            command=self.on_show_help,
+        )
+        self.help_btn.pack(side=tk.RIGHT, padx=(self._px(6), 0))
 
         self.clear_btn = ttk.Button(
             toolbar,
@@ -4585,6 +4840,86 @@ class PhotoCalendarApp:
         self.progressbar.configure(value=0.0)
         self.status_var.set("Cleared all image slots.")
 
+    def on_show_help(self) -> None:
+        """Open (or focus) the formatted Help pop-up dialog."""
+        if self._help_window is not None and self._help_window.winfo_exists():
+            self._help_window.deiconify()
+            self._help_window.lift()
+            self._help_window.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_TITLE} — Help")
+        win.configure(background="#F1F5F9")
+        win.transient(self.root)
+        if self._icon_images:
+            try:
+                win.iconphoto(False, *self._icon_images)
+            except Exception:
+                pass
+
+        dlg_w = self._px(680)
+        dlg_h = self._px(580)
+        win.minsize(self._px(480), self._px(380))
+
+        self.root.update_idletasks()
+        root_x = self.root.winfo_rootx()
+        root_y = self.root.winfo_rooty()
+        root_w = self.root.winfo_width()
+        root_h = self.root.winfo_height()
+        pos_x = max(20, root_x + (root_w - dlg_w) // 2)
+        pos_y = max(20, root_y + (root_h - dlg_h) // 2)
+        win.geometry(f"{dlg_w}x{dlg_h}+{pos_x}+{pos_y}")
+
+        pad = self._px(14)
+        outer = ttk.Frame(win, padding=(pad, pad, pad, pad), style="App.TFrame")
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        card = ttk.Frame(outer, padding=(1, 1, 1, 1), style="Card.TFrame")
+        card.pack(fill=tk.BOTH, expand=True, pady=(0, self._px(10)))
+
+        text_pad_x = self._px(16)
+        text_pad_y = self._px(12)
+        text_widget = tk.Text(
+            card,
+            wrap=tk.WORD,
+            background="#FFFFFF",
+            foreground="#1E293B",
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightthickness=0,
+            padx=text_pad_x,
+            pady=text_pad_y,
+            cursor="arrow",
+        )
+        scrollbar = ttk.Scrollbar(card, orient=tk.VERTICAL, command=text_widget.yview)
+        text_widget.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        render_markdown_into_text_widget(text_widget, HELP_MARKDOWN, self.dpi_scale)
+
+        btn_row = ttk.Frame(outer, style="App.TFrame")
+        btn_row.pack(fill=tk.X)
+
+        def _close_help(_event: object = None) -> None:
+            self._help_window = None
+            if win.winfo_exists():
+                win.destroy()
+
+        close_btn = ttk.Button(
+            btn_row,
+            text="Close",
+            style="Primary.TButton",
+            command=_close_help,
+        )
+        close_btn.pack(side=tk.RIGHT)
+
+        win.protocol("WM_DELETE_WINDOW", _close_help)
+        win.bind("<Escape>", _close_help)
+        self._help_window = win
+        close_btn.focus_set()
+
     def on_browse_profile(self) -> None:
         if self._is_generating:
             return
@@ -4828,13 +5163,29 @@ class PhotoCalendarApp:
         batch_output_dirs: dict[Path, Path] = {}
 
         def _resolve_batch_output_dir(source_parent: Path) -> Path:
-            key = source_parent.resolve()
-            if key not in batch_output_dirs:
-                batch_output_dirs[key] = create_unique_temp_output_dir(source_parent)
-            return batch_output_dirs[key]
+            with _CALENDAR_LOG_LOCK:
+                key = source_parent.resolve()
+                if key not in batch_output_dirs:
+                    batch_output_dirs[key] = create_unique_temp_output_dir(source_parent)
+                return batch_output_dirs[key]
 
+        unique_source_parents: list[Path] = []
+        seen_parents: set[Path] = set()
+        for _slot, img_path in jobs:
+            resolved_parent = img_path.parent.resolve()
+            if resolved_parent not in seen_parents:
+                seen_parents.add(resolved_parent)
+                unique_source_parents.append(resolved_parent)
+
+        def _resolve_batch_log_paths() -> list[Path]:
+            return [
+                _resolve_batch_output_dir(src_parent) / CALENDAR_LOG_FILENAME
+                for src_parent in unique_source_parents
+            ]
+
+        CALENDAR_LOG_HANDLER.bind_batch_resolver(_resolve_batch_log_paths)
         try:
-            # Preflight: validate DEVMODE, query GDI page metrics, and verify page fit BEFORE creating temp/PDFs
+            # Preflight: validate DEVMODE, query GDI page metrics, and verify page fit BEFORE creating PDFs
             page_metrics, validated_devmode_bytes, refreshed_printer_settings = (
                 query_printer_page_metrics_and_settings(
                     printer_name=printer_name,
@@ -4929,7 +5280,7 @@ class PhotoCalendarApp:
                 completed_result = replace(
                     pdf_result,
                     output_tiff_path=tiff_path,
-                    ghostscript_log_path=log_path,
+                    calendar_log_path=log_path,
                     print_result=print_res,
                 )
                 completed.append(completed_result)
@@ -4955,6 +5306,8 @@ class PhotoCalendarApp:
         except Exception as exc:
             LOGGER.error("Batch PDF/X-4 generation, rasterization, and printing failed: %s", exc)
             self._worker_queue.put(("error", str(exc), completed))
+        finally:
+            CALENDAR_LOG_HANDLER.unbind_batch_resolver()
 
     def _poll_worker_queue(self) -> None:
         finished = False
@@ -4986,7 +5339,7 @@ class PhotoCalendarApp:
                 self.progressbar.configure(value=float(len(results)))
                 self.status_var.set(
                     f"Completed & printed {len(results)} sheet(s) ({printer_dpi.display_label}) — "
-                    f"summary written to {GHOSTSCRIPT_LOG_FILENAME}."
+                    f"summary written to {CALENDAR_LOG_FILENAME}."
                 )
                 finished = True
 
@@ -5000,7 +5353,9 @@ class PhotoCalendarApp:
                 fit_err_text = str(msg[1])
                 partial_results: list[GeneratedSheetResult] = msg[2]  # type: ignore[assignment]
                 self._finish_generation_state()
-                self.status_var.set("Aborted — sheet does not fit the selected printer page size.")
+                self.status_var.set(
+                    f"Aborted — sheet does not fit the selected printer page size (see {CALENDAR_LOG_FILENAME})."
+                )
                 prefix = (
                     f"Completed and printed {len(partial_results)} sheet(s) before abort.\n\n"
                     if partial_results
@@ -5017,7 +5372,9 @@ class PhotoCalendarApp:
                 err_text = str(msg[1])
                 partial_results = msg[2]  # type: ignore[assignment]
                 self._finish_generation_state()
-                self.status_var.set("PDF creation / rasterization / printing aborted due to an error.")
+                self.status_var.set(
+                    f"PDF creation / rasterization / printing aborted due to an error (see {CALENDAR_LOG_FILENAME})."
+                )
                 prefix = (
                     f"Completed {len(partial_results)} sheet(s) before error.\n\n"
                     if partial_results
@@ -5054,6 +5411,7 @@ class PhotoCalendarApp:
                 self._worker_thread.join(timeout=3.0)
         if self._persist_config_on_close:
             self.save_current_config()
+        CALENDAR_LOG_HANDLER.flush_pending_to_existing_recent_logs()
         self.root.destroy()
 
 
@@ -5062,12 +5420,21 @@ class PhotoCalendarApp:
 # ==============================================================================
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
+    configure_silent_calendar_logging()
     configure_windows_high_dpi_and_appid()
     root = tk.Tk()
+
+    def _handle_tk_callback_exception(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_traceback: TracebackType | None,
+    ) -> None:
+        tb_text = "".join(
+            traceback.format_exception(exc_type, exc_value, exc_traceback)
+        ).rstrip()
+        LOGGER.error("Unhandled UI callback error:\n%s", tb_text)
+
+    root.report_callback_exception = _handle_tk_callback_exception  # type: ignore[method-assign]
     if "--smoke-test" in sys.argv[1:]:
         root.withdraw()
         PhotoCalendarApp(root, persist_config_on_close=False)
