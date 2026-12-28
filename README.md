@@ -32,6 +32,19 @@ A single-file Windows 11 High-DPI desktop application for generating strictly co
 ```powershell
 uv run calendar_page.py
 ```
+or
+
+Create a desktop shortcut:
+Download the favicon from ```https://github.com/MarkusThieme/photo-calendar/blob/main/favicon.ico```
+Right-click on the Windows desktop and click "New Shortcut".
+
+In the Type the location of the item box, paste the following command:
+
+ ```uvw run https://raw.githubusercontent.com/MarkusThieme/photo-calendar/main/calendar_page.py```
+
+Add the downloaded favicon as symbol.
+
+
 
 1. Click **Load Images…** and select JPEG or TIFF files whose filenames include `month01`..`month13`, `month_01`..`month_13`, or `month-01`..`month-13` (`01`–`12` = January–December, `13` = Cover).
 2. Select your **Printer** (click **Printer Settings** to configure and persist driver settings such as 17" roll paper, page size, media type, and *Off (No Color Adjustment)*), and verify your **Printer Colour Profile** (`.icc` / `.icm`) and **Ghostscript path** (`gswin64c.exe`).
