@@ -103,8 +103,9 @@ CALENDAR_LOG_FILENAME = "calendar.log"
 DEFAULT_CALENDAR_LOCATION = "Bavaria, Germany"
 COUNTRY_OPTIONS: tuple[str, ...] = ("Bavaria, Germany",)
 
-# Bleed margin (in mm) programmatically added to nominal layout width and height for actual page size
-PAGE_BLEED_ADDITION_MM = 1.0
+# Bleed margin (in mm) added on each of the four edges (0.5 mm per edge -> +1.0 mm page width & height)
+EDGE_BLEED_MM = 0.5
+PAGE_BLEED_ADDITION_MM = 2.0 * EDGE_BLEED_MM
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,7 @@ class CalendarLayoutSpec:
     name: str
     nominal_width_mm: float
     nominal_height_mm: float
-    rectangle_height_mm: float
+    nominal_rectangle_height_mm: float
     text_target_height_mm: float
     month_to_days_gap_mm: float
     inter_day_gap_mm: float
@@ -127,6 +128,16 @@ class CalendarLayoutSpec:
     def page_height_mm(self) -> float:
         return self.nominal_height_mm + PAGE_BLEED_ADDITION_MM
 
+    @property
+    def rectangle_height_mm(self) -> float:
+        """Actual rendered bottom overlay bar height in mm (nominal height + 0.5 mm bottom bleed)."""
+        return self.nominal_rectangle_height_mm + EDGE_BLEED_MM
+
+    @property
+    def text_bottom_bleed_offset_mm(self) -> float:
+        """Vertical upward shift in mm compensating for the 0.5 mm bottom trim bleed."""
+        return EDGE_BLEED_MM
+
 
 DEFAULT_LAYOUT_NAME = "Landscape 420 mm x 280 mm"
 CALENDAR_LAYOUTS: dict[str, CalendarLayoutSpec] = {
@@ -134,7 +145,7 @@ CALENDAR_LAYOUTS: dict[str, CalendarLayoutSpec] = {
         name="Landscape 420 mm x 280 mm",
         nominal_width_mm=420.0,
         nominal_height_mm=280.0,
-        rectangle_height_mm=19.0,
+        nominal_rectangle_height_mm=19.0,
         text_target_height_mm=4.0,
         month_to_days_gap_mm=12.0,
         inter_day_gap_mm=5.0,
@@ -143,7 +154,7 @@ CALENDAR_LAYOUTS: dict[str, CalendarLayoutSpec] = {
         name="Landscape 600 mm x 400 mm",
         nominal_width_mm=600.0,
         nominal_height_mm=400.0,
-        rectangle_height_mm=27.0,
+        nominal_rectangle_height_mm=27.0,
         text_target_height_mm=5.8,
         month_to_days_gap_mm=17.4,
         inter_day_gap_mm=7.3,
@@ -2120,7 +2131,11 @@ def validate_environment_and_profiles(
             f"TRIM_INSET_MM={TRIM_INSET_MM} mm is invalid for MediaBox "
             f"{page_w_mm} x {page_h_mm} mm."
         )
-    if resolved_layout.rectangle_height_mm <= 0 or resolved_layout.rectangle_height_mm > page_h_mm:
+    if (
+        resolved_layout.nominal_rectangle_height_mm <= 0
+        or resolved_layout.rectangle_height_mm <= 0
+        or resolved_layout.rectangle_height_mm > page_h_mm
+    ):
         raise ValueError(
             f"rectangle_height_mm={resolved_layout.rectangle_height_mm} mm must be within "
             f"(0, {page_h_mm}]."
@@ -2379,6 +2394,8 @@ def build_reportlab_overlay_pdf(
     rect_h_pt: float,
     font_sizing: FontSizing,
     layout: SheetLayout,
+    *,
+    bottom_bleed_pt: float = EDGE_BLEED_MM * PT_PER_MM,
 ) -> bytes:
     """Build in-memory PDF with subsetted TrueType typography and bottom overlay bar."""
     buffer = io.BytesIO()
@@ -2397,7 +2414,8 @@ def build_reportlab_overlay_pdf(
     c.setFont(font_sizing.font_name, font_sizing.font_size_pt)
 
     x_cursor_pt = (page_w_pt - layout.total_width_pt) / 2.0
-    y_baseline_pt = (rect_h_pt - font_sizing.cap_height_pt) / 2.0
+    visible_rect_h_pt = rect_h_pt - bottom_bleed_pt
+    y_baseline_pt = bottom_bleed_pt + (visible_rect_h_pt - font_sizing.cap_height_pt) / 2.0
 
     for token in layout.tokens:
         # Force explicit rg emission even for (0, 0, 0) so ReportLab never falls back to default DeviceGray
@@ -3189,6 +3207,7 @@ def generate_calendar_sheet_pdf(
     page_h_pt = resolved_layout.page_height_mm * PT_PER_MM
     trim_inset_pt = TRIM_INSET_MM * PT_PER_MM
     rect_h_pt = resolved_layout.rectangle_height_mm * PT_PER_MM
+    bottom_bleed_pt = resolved_layout.text_bottom_bleed_offset_mm * PT_PER_MM
     usable_width_pt = page_w_pt - 2.0 * (HORIZONTAL_MARGIN_MM * PT_PER_MM)
 
     layout = build_and_validate_sheet_layout(
@@ -3208,6 +3227,7 @@ def generate_calendar_sheet_pdf(
         rect_h_pt=rect_h_pt,
         font_sizing=resolved_sizing,
         layout=layout,
+        bottom_bleed_pt=bottom_bleed_pt,
     )
 
     if slot == 13:
