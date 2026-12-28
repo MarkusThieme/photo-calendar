@@ -272,8 +272,68 @@ class SheetLayout:
 
 
 @dataclass(frozen=True)
+class PrinterPageMetrics:
+    """Device-pixel page dimensions, printable area, hardware margins, and DPI from a GDI Printer DC."""
+
+    dpi: PrinterDpi
+    physical_width_px: int
+    physical_height_px: int
+    printable_width_px: int
+    printable_height_px: int
+    offset_x_px: int
+    offset_y_px: int
+
+    @property
+    def physical_width_mm(self) -> float:
+        return self.physical_width_px * 25.4 / self.dpi.xdpi
+
+    @property
+    def physical_height_mm(self) -> float:
+        return self.physical_height_px * 25.4 / self.dpi.ydpi
+
+    @property
+    def printable_width_mm(self) -> float:
+        return self.printable_width_px * 25.4 / self.dpi.xdpi
+
+    @property
+    def printable_height_mm(self) -> float:
+        return self.printable_height_px * 25.4 / self.dpi.ydpi
+
+
+@dataclass(frozen=True)
+class PageFitPlacement:
+    """Resolved orientation and physically centered GDI destination coordinates (in device pixels)."""
+
+    rotation_deg: int
+    placed_width_px: int
+    placed_height_px: int
+    x_px: int
+    y_px: int
+    raw_x_px: int
+    raw_y_px: int
+
+    @property
+    def orientation_label(self) -> str:
+        return "0° (as-is)" if self.rotation_deg == 0 else "90° clockwise"
+
+
+@dataclass(frozen=True)
+class PrintJobResult:
+    """Summary of one completed Windows GDI print job."""
+
+    printer_name: str
+    job_id: int
+    doc_name: str
+    metrics: PrinterPageMetrics
+    tiff_width_px: int
+    tiff_height_px: int
+    placement: PageFitPlacement
+    status: str = "SUCCESS"
+
+
+@dataclass(frozen=True)
 class GeneratedSheetResult:
-    """Summary of one generated and self-audited PDF/X-4 calendar sheet (and optional raster TIFF)."""
+    """Summary of one generated and self-audited PDF/X-4 calendar sheet (and raster/print results)."""
 
     slot: int
     slot_label: str
@@ -288,6 +348,7 @@ class GeneratedSheetResult:
     side_margin_mm: float
     output_tiff_path: Path | None = None
     ghostscript_log_path: Path | None = None
+    print_result: PrintJobResult | None = None
 
 
 @dataclass(frozen=True)
@@ -591,7 +652,7 @@ def is_sunday_or_bankholiday(d: datetime.date) -> bool:
 
 
 # ==============================================================================
-# Windows Printer Enumeration, DEVMODEW Configuration, & DPI Querying
+# Windows Printer Enumeration, DEVMODEW Configuration, & GDI Printing
 # ==============================================================================
 
 _DM_OUT_BUFFER = 0x0002
@@ -599,8 +660,59 @@ _DM_IN_PROMPT = 0x0004
 _DM_IN_BUFFER = 0x0008
 _IDOK = 1
 _IDCANCEL = 2
+_GDI_HORZRES = 8
+_GDI_VERTRES = 10
 _GDI_LOGPIXELSX = 88
 _GDI_LOGPIXELSY = 90
+_GDI_PHYSICALWIDTH = 110
+_GDI_PHYSICALHEIGHT = 111
+_GDI_PHYSICALOFFSETX = 112
+_GDI_PHYSICALOFFSETY = 113
+_GDI_ICM_OFF = 1
+_GDI_BI_RGB = 0
+_GDI_DIB_RGB_COLORS = 0
+_GDI_SRCCOPY = 0x00CC0020
+_GDI_ERROR = -1
+_PAGE_FIT_TOLERANCE_PX = 2
+_PRINT_BAND_ROWS = 512
+
+
+class PrinterPageFitError(Exception):
+    """Raised when a calendar sheet does not fit the selected printer's printable area."""
+
+
+class PrintCancelledError(Exception):
+    """Raised when an in-flight Windows GDI print job is cancelled by the user."""
+
+
+class _DOCINFOW(ctypes.Structure):
+    """Win32 DOCINFOW structure passed to StartDocW."""
+
+    _fields_ = [
+        ("cbSize", ctypes.c_int),
+        ("lpszDocName", wintypes.LPCWSTR),
+        ("lpszOutput", wintypes.LPCWSTR),
+        ("lpszDatatype", wintypes.LPCWSTR),
+        ("fwType", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    """Win32 40-byte BITMAPINFOHEADER structure for top-down 24-bit BGR StretchDIBits bands."""
+
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
 
 
 class _DEVMODEW_HEAD(ctypes.Structure):
@@ -699,7 +811,495 @@ def _get_winspool_and_gdi32() -> tuple[ctypes.WinDLL, ctypes.WinDLL]:
     gdi32.GetDeviceCaps.restype = ctypes.c_int
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
     gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.SetICMMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetICMMode.restype = ctypes.c_int
+    gdi32.StartDocW.argtypes = [wintypes.HDC, ctypes.POINTER(_DOCINFOW)]
+    gdi32.StartDocW.restype = ctypes.c_int
+    gdi32.StartPage.argtypes = [wintypes.HDC]
+    gdi32.StartPage.restype = ctypes.c_int
+    gdi32.EndPage.argtypes = [wintypes.HDC]
+    gdi32.EndPage.restype = ctypes.c_int
+    gdi32.EndDoc.argtypes = [wintypes.HDC]
+    gdi32.EndDoc.restype = ctypes.c_int
+    gdi32.AbortDoc.argtypes = [wintypes.HDC]
+    gdi32.AbortDoc.restype = ctypes.c_int
+    gdi32.StretchDIBits.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        ctypes.POINTER(_BITMAPINFOHEADER),
+        wintypes.UINT,
+        wintypes.DWORD,
+    ]
+    gdi32.StretchDIBits.restype = ctypes.c_int
     return winspool, gdi32
+
+
+def _read_printer_page_metrics_from_dc(
+    gdi32: ctypes.WinDLL,
+    hdc: int,
+    printer_name: str,
+) -> PrinterPageMetrics:
+    """Query DPI, physical page size, printable area, and hardware offsets from an open Printer DC."""
+    xdpi = int(gdi32.GetDeviceCaps(hdc, _GDI_LOGPIXELSX))
+    ydpi = int(gdi32.GetDeviceCaps(hdc, _GDI_LOGPIXELSY))
+    phys_w = int(gdi32.GetDeviceCaps(hdc, _GDI_PHYSICALWIDTH))
+    phys_h = int(gdi32.GetDeviceCaps(hdc, _GDI_PHYSICALHEIGHT))
+    horz_res = int(gdi32.GetDeviceCaps(hdc, _GDI_HORZRES))
+    vert_res = int(gdi32.GetDeviceCaps(hdc, _GDI_VERTRES))
+    off_x = int(gdi32.GetDeviceCaps(hdc, _GDI_PHYSICALOFFSETX))
+    off_y = int(gdi32.GetDeviceCaps(hdc, _GDI_PHYSICALOFFSETY))
+
+    if xdpi <= 0 or ydpi <= 0 or phys_w <= 0 or phys_h <= 0 or horz_res <= 0 or vert_res <= 0:
+        raise RuntimeError(
+            f"Printer '{printer_name}' returned invalid GDI device capabilities "
+            f"(DPI={xdpi}x{ydpi}, physical={phys_w}x{phys_h}, printable={horz_res}x{vert_res})."
+        )
+    return PrinterPageMetrics(
+        dpi=PrinterDpi(xdpi=xdpi, ydpi=ydpi),
+        physical_width_px=phys_w,
+        physical_height_px=phys_h,
+        printable_width_px=horz_res,
+        printable_height_px=vert_res,
+        offset_x_px=off_x,
+        offset_y_px=off_y,
+    )
+
+
+def _try_center_image_on_page(
+    metrics: PrinterPageMetrics,
+    img_w: int,
+    img_h: int,
+    rotation_deg: int,
+) -> PageFitPlacement | None:
+    """Check whether (img_w x img_h) physically centered fits within the printable area (±2 px)."""
+    raw_x = round((metrics.physical_width_px - img_w) / 2.0) - metrics.offset_x_px
+    raw_y = round((metrics.physical_height_px - img_h) / 2.0) - metrics.offset_y_px
+    tol = _PAGE_FIT_TOLERANCE_PX
+
+    if (
+        raw_x >= -tol
+        and raw_y >= -tol
+        and (raw_x + img_w) <= (metrics.printable_width_px + tol)
+        and (raw_y + img_h) <= (metrics.printable_height_px + tol)
+    ):
+        max_x = max(0, metrics.printable_width_px - img_w)
+        max_y = max(0, metrics.printable_height_px - img_h)
+        clamped_x = min(max(raw_x, 0), max_x)
+        clamped_y = min(max(raw_y, 0), max_y)
+        return PageFitPlacement(
+            rotation_deg=rotation_deg,
+            placed_width_px=img_w,
+            placed_height_px=img_h,
+            x_px=clamped_x,
+            y_px=clamped_y,
+            raw_x_px=raw_x,
+            raw_y_px=raw_y,
+        )
+    return None
+
+
+def check_image_fits_printer_page(
+    metrics: PrinterPageMetrics,
+    tiff_width_px: int,
+    tiff_height_px: int,
+    *,
+    printer_name: str,
+    context_label: str = "Calendar sheet",
+) -> PageFitPlacement:
+    """Verify 0° (as-is) or 90° clockwise centered fit on the printer page; raise PrinterPageFitError if neither fits."""
+    fit_0 = _try_center_image_on_page(metrics, tiff_width_px, tiff_height_px, rotation_deg=0)
+    if fit_0 is not None:
+        return fit_0
+
+    asymmetric_note = ""
+    if metrics.dpi.xdpi == metrics.dpi.ydpi:
+        fit_90 = _try_center_image_on_page(metrics, tiff_height_px, tiff_width_px, rotation_deg=90)
+        if fit_90 is not None:
+            return fit_90
+    else:
+        asymmetric_note = (
+            f"\nNote: 90° clockwise post-rasterization rotation is unavailable because the printer "
+            f"uses asymmetric resolution ({metrics.dpi.xdpi} × {metrics.dpi.ydpi} dpi)."
+        )
+
+    req_w_mm = tiff_width_px * 25.4 / metrics.dpi.xdpi
+    req_h_mm = tiff_height_px * 25.4 / metrics.dpi.ydpi
+    raise PrinterPageFitError(
+        f"{context_label} does not fit on the configured page of printer '{printer_name}' "
+        f"(neither unrotated 0° nor rotated 90° clockwise).\n\n"
+        f"Required image size:\n"
+        f"  {req_w_mm:.1f} × {req_h_mm:.1f} mm "
+        f"({tiff_width_px} × {tiff_height_px} px at {metrics.dpi.display_label})\n\n"
+        f"Printer physical page size:\n"
+        f"  {metrics.physical_width_mm:.1f} × {metrics.physical_height_mm:.1f} mm "
+        f"({metrics.physical_width_px} × {metrics.physical_height_px} px)\n\n"
+        f"Printer printable area:\n"
+        f"  {metrics.printable_width_mm:.1f} × {metrics.printable_height_mm:.1f} mm "
+        f"({metrics.printable_width_px} × {metrics.printable_height_px} px)\n"
+        f"  Hardware margins (left, top): {metrics.offset_x_px} px, {metrics.offset_y_px} px"
+        f"{asymmetric_note}\n\n"
+        f"Please click 'Printer Settings' to select a larger paper size and try again."
+    )
+
+
+def query_printer_page_metrics_and_settings(
+    printer_name: str,
+    saved_devmode_bytes: bytes | None = None,
+) -> tuple[PrinterPageMetrics, bytes, PrinterDriverSettings]:
+    """Validate DEVMODEW, open a GDI Printer DC, and return (PrinterPageMetrics, devmode_bytes, PrinterDriverSettings)."""
+    winspool, gdi32 = _get_winspool_and_gdi32()
+    h_printer = wintypes.HANDLE()
+    if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not open Windows printer '{printer_name}' (Win32 error {err})."
+        )
+
+    try:
+        validated_bytes, _cb = _validate_or_default_devmode_bytes(
+            winspool, h_printer, printer_name, saved_devmode_bytes
+        )
+    finally:
+        winspool.ClosePrinter(h_printer)
+
+    dev_buf = ctypes.create_string_buffer(validated_bytes, len(validated_bytes))
+    hdc = gdi32.CreateDCW("WINSPOOL", printer_name, None, dev_buf)
+    if not hdc:
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not create Windows GDI Printer DC for '{printer_name}' (Win32 error {err})."
+        )
+    try:
+        metrics = _read_printer_page_metrics_from_dc(gdi32, hdc, printer_name)
+    finally:
+        gdi32.DeleteDC(hdc)
+
+    settings = _build_printer_driver_settings(validated_bytes, metrics.dpi)
+    return metrics, validated_bytes, settings
+
+
+def _append_print_log_entry(
+    log_path: Path,
+    *,
+    tiff_path: Path,
+    printer_name: str,
+    doc_name: str,
+    job_id: int | None,
+    metrics: PrinterPageMetrics | None,
+    tiff_width_px: int | None,
+    tiff_height_px: int | None,
+    placement: PageFitPlacement | None,
+    status: str,
+    detail: str | None = None,
+) -> None:
+    """Append a timestamped Windows GDI printing log entry to ghostscript.log."""
+    timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    lines = [
+        "=" * 80,
+        f"[{timestamp}] GDI Printing: {tiff_path.name}",
+        f"Printer: {printer_name}",
+        f"Spooler job name: {doc_name}",
+        f"Spooler job ID: {job_id if job_id is not None else 'N/A'}",
+    ]
+    if metrics is not None:
+        lines.extend([
+            f"Queried DPI: {metrics.dpi.xdpi} x {metrics.dpi.ydpi} dpi",
+            (
+                f"Physical page: {metrics.physical_width_px} x {metrics.physical_height_px} px "
+                f"({metrics.physical_width_mm:.2f} x {metrics.physical_height_mm:.2f} mm)"
+            ),
+            (
+                f"Printable area: {metrics.printable_width_px} x {metrics.printable_height_px} px "
+                f"({metrics.printable_width_mm:.2f} x {metrics.printable_height_mm:.2f} mm), "
+                f"hardware offsets: ({metrics.offset_x_px}, {metrics.offset_y_px}) px"
+            ),
+        ])
+    if tiff_width_px is not None and tiff_height_px is not None:
+        lines.append(f"TIFF dimensions: {tiff_width_px} x {tiff_height_px} px (24-bit RGB)")
+    if placement is not None:
+        lines.append(f"Orientation: {placement.orientation_label}")
+        lines.append(
+            f"Centered placement (printable coords): x={placement.x_px}, y={placement.y_px} px "
+            f"(placed {placement.placed_width_px} x {placement.placed_height_px} px; "
+            f"raw centered: x={placement.raw_x_px}, y={placement.raw_y_px})"
+        )
+    lines.append(f"Status: {status}")
+    if detail:
+        lines.append("-" * 80)
+        lines.append(detail.rstrip())
+    lines.append("")
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fp:
+        fp.write("\n".join(lines) + "\n")
+
+
+def print_tiff_to_windows_printer(
+    *,
+    printer_name: str,
+    devmode_bytes: bytes,
+    tiff_path: Path,
+    calendar_year: int,
+    log_path: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    output_file_override: Path | None = None,
+) -> PrintJobResult:
+    """Print an 8-bit/channel RGB TIFF in a dedicated Windows GDI print job with 1:1 banded blitting."""
+    resolved_log_path = (
+        tiff_path.parent / GHOSTSCRIPT_LOG_FILENAME if log_path is None else log_path
+    )
+    doc_name = f"Photo Calendar {calendar_year} - {tiff_path.name}"
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise PrintCancelledError()
+
+    if not tiff_path.is_file():
+        raise FileNotFoundError(f"Rasterized TIFF file does not exist on disk: {tiff_path}")
+
+    rgb_arr = tifffile.imread(tiff_path)
+    if rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3 or rgb_arr.dtype != np.uint8:
+        raise ValueError(
+            f"Expected 8-bit/channel 3-channel RGB TIFF for GDI printing '{tiff_path.name}'; "
+            f"got shape={rgb_arr.shape}, dtype={rgb_arr.dtype}."
+        )
+    tiff_h_px = int(rgb_arr.shape[0])
+    tiff_w_px = int(rgb_arr.shape[1])
+
+    _winspool, gdi32 = _get_winspool_and_gdi32()
+    dev_buf = ctypes.create_string_buffer(devmode_bytes, len(devmode_bytes))
+    hdc = gdi32.CreateDCW("WINSPOOL", printer_name, None, dev_buf)
+    if not hdc:
+        err = ctypes.get_last_error()
+        err_msg = f"CreateDCW failed for printer '{printer_name}' (Win32 error {err})."
+        _append_print_log_entry(
+            resolved_log_path,
+            tiff_path=tiff_path,
+            printer_name=printer_name,
+            doc_name=doc_name,
+            job_id=None,
+            metrics=None,
+            tiff_width_px=tiff_w_px,
+            tiff_height_px=tiff_h_px,
+            placement=None,
+            status="FAILED",
+            detail=err_msg,
+        )
+        raise RuntimeError(err_msg)
+
+    metrics: PrinterPageMetrics | None = None
+    placement: PageFitPlacement | None = None
+    job_id: int | None = None
+    doc_started = False
+
+    try:
+        metrics = _read_printer_page_metrics_from_dc(gdi32, hdc, printer_name)
+        placement = check_image_fits_printer_page(
+            metrics,
+            tiff_w_px,
+            tiff_h_px,
+            printer_name=printer_name,
+            context_label=f"Rasterized TIFF '{tiff_path.name}'",
+        )
+
+        # Rotate 90° clockwise in memory when required
+        if placement.rotation_deg == 90:
+            rgb_to_print = np.rot90(rgb_arr, k=-1)
+        else:
+            rgb_to_print = rgb_arr
+
+        placed_h = int(rgb_to_print.shape[0])
+        placed_w = int(rgb_to_print.shape[1])
+        if placed_w != placement.placed_width_px or placed_h != placement.placed_height_px:
+            raise RuntimeError(
+                f"Internal rotated dimension mismatch: got {placed_w}x{placed_h}, "
+                f"expected {placement.placed_width_px}x{placement.placed_height_px}."
+            )
+
+        # Disable Windows ICM because Ghostscript already converted to the printer's ICC profile
+        icm_rc = int(gdi32.SetICMMode(hdc, _GDI_ICM_OFF))
+        if icm_rc == 0:
+            LOGGER.warning(
+                "SetICMMode(ICM_OFF) returned 0 for printer '%s' (Win32 error %d); continuing.",
+                printer_name,
+                ctypes.get_last_error(),
+            )
+
+        doc_info = _DOCINFOW(
+            cbSize=ctypes.sizeof(_DOCINFOW),
+            lpszDocName=doc_name,
+            lpszOutput=str(output_file_override) if output_file_override is not None else None,
+            lpszDatatype=None,
+            fwType=0,
+        )
+        raw_job_id = int(gdi32.StartDocW(hdc, ctypes.byref(doc_info)))
+        if raw_job_id <= 0:
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"StartDocW failed for '{tiff_path.name}' on '{printer_name}' "
+                f"(rc={raw_job_id}, Win32 error {err})."
+            )
+        job_id = raw_job_id
+        doc_started = True
+
+        sp_rc = int(gdi32.StartPage(hdc))
+        if sp_rc <= 0:
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"StartPage failed for '{tiff_path.name}' on '{printer_name}' "
+                f"(rc={sp_rc}, Win32 error {err})."
+            )
+
+        # 1:1 device-pixel banded top-down 24-bit BGR DIB blit (4-byte DWORD-aligned row stride)
+        row_bytes = placed_w * 3
+        stride = (row_bytes + 3) & ~3
+        x_ppm = round(metrics.dpi.xdpi / 0.0254)
+        y_ppm = round(metrics.dpi.ydpi / 0.0254)
+
+        for row_start in range(0, placed_h, _PRINT_BAND_ROWS):
+            if cancel_event is not None and cancel_event.is_set():
+                raise PrintCancelledError()
+
+            row_end = min(row_start + _PRINT_BAND_ROWS, placed_h)
+            band_h = row_end - row_start
+            band_bgr = rgb_to_print[row_start:row_end, :, ::-1]
+
+            if stride == row_bytes:
+                band_buf = np.ascontiguousarray(band_bgr, dtype=np.uint8)
+            else:
+                band_buf = np.zeros((band_h, stride), dtype=np.uint8)
+                band_buf[:, :row_bytes] = band_bgr.reshape(band_h, row_bytes)
+
+            bmi = _BITMAPINFOHEADER(
+                biSize=ctypes.sizeof(_BITMAPINFOHEADER),
+                biWidth=placed_w,
+                biHeight=-band_h,  # negative = top-down DIB
+                biPlanes=1,
+                biBitCount=24,
+                biCompression=_GDI_BI_RGB,
+                biSizeImage=stride * band_h,
+                biXPelsPerMeter=x_ppm,
+                biYPelsPerMeter=y_ppm,
+                biClrUsed=0,
+                biClrImportant=0,
+            )
+
+            copied = int(
+                gdi32.StretchDIBits(
+                    hdc,
+                    placement.x_px,
+                    placement.y_px + row_start,
+                    placed_w,
+                    band_h,
+                    0,
+                    0,
+                    placed_w,
+                    band_h,
+                    band_buf.ctypes.data,
+                    ctypes.byref(bmi),
+                    _GDI_DIB_RGB_COLORS,
+                    _GDI_SRCCOPY,
+                )
+            )
+            if copied <= 0 or copied == _GDI_ERROR:
+                err = ctypes.get_last_error()
+                raise RuntimeError(
+                    f"StretchDIBits failed on band rows {row_start}..{row_end} for "
+                    f"'{tiff_path.name}' on '{printer_name}' (rc={copied}, Win32 error {err})."
+                )
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise PrintCancelledError()
+
+        ep_rc = int(gdi32.EndPage(hdc))
+        if ep_rc <= 0:
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"EndPage failed for '{tiff_path.name}' on '{printer_name}' "
+                f"(rc={ep_rc}, Win32 error {err})."
+            )
+
+        ed_rc = int(gdi32.EndDoc(hdc))
+        if ed_rc <= 0:
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"EndDoc failed for '{tiff_path.name}' on '{printer_name}' "
+                f"(rc={ed_rc}, Win32 error {err})."
+            )
+        doc_started = False
+
+    except PrintCancelledError:
+        if doc_started:
+            gdi32.AbortDoc(hdc)
+            doc_started = False
+        _append_print_log_entry(
+            resolved_log_path,
+            tiff_path=tiff_path,
+            printer_name=printer_name,
+            doc_name=doc_name,
+            job_id=job_id,
+            metrics=metrics,
+            tiff_width_px=tiff_w_px,
+            tiff_height_px=tiff_h_px,
+            placement=placement,
+            status="CANCELLED",
+            detail="Print job aborted cleanly (AbortDoc) due to user cancellation.",
+        )
+        raise
+
+    except Exception as exc:
+        if doc_started:
+            gdi32.AbortDoc(hdc)
+            doc_started = False
+        _append_print_log_entry(
+            resolved_log_path,
+            tiff_path=tiff_path,
+            printer_name=printer_name,
+            doc_name=doc_name,
+            job_id=job_id,
+            metrics=metrics,
+            tiff_width_px=tiff_w_px,
+            tiff_height_px=tiff_h_px,
+            placement=placement,
+            status="FAILED",
+            detail=str(exc),
+        )
+        raise
+
+    finally:
+        gdi32.DeleteDC(hdc)
+
+    assert metrics is not None and placement is not None and job_id is not None
+    _append_print_log_entry(
+        resolved_log_path,
+        tiff_path=tiff_path,
+        printer_name=printer_name,
+        doc_name=doc_name,
+        job_id=job_id,
+        metrics=metrics,
+        tiff_width_px=tiff_w_px,
+        tiff_height_px=tiff_h_px,
+        placement=placement,
+        status="SUCCESS",
+    )
+
+    return PrintJobResult(
+        printer_name=printer_name,
+        job_id=job_id,
+        doc_name=doc_name,
+        metrics=metrics,
+        tiff_width_px=tiff_w_px,
+        tiff_height_px=tiff_h_px,
+        placement=placement,
+        status="SUCCESS",
+    )
 
 
 def _query_dpi_from_printer_dc_or_devmode(
@@ -2410,7 +3010,7 @@ def generate_calendar_sheet_pdf(
 
 
 # ==============================================================================
-# Ghostscript PDF Diagnosis & 48-Bit LZW TIFF Rasterization
+# Ghostscript PDF Diagnosis & 24-Bit (8-Bit/Channel) LZW TIFF Rasterization
 # ==============================================================================
 
 class GhostscriptCancelledError(Exception):
@@ -2447,7 +3047,7 @@ def build_ghostscript_rasterize_args(
     *,
     black_point_compensation: bool = DEFAULT_BLACK_POINT_COMPENSATION,
 ) -> list[str]:
-    """Build Ghostscript command-line arguments for 48-bit LZW TIFF rasterization."""
+    """Build Ghostscript command-line arguments for 24-bit (8-bit/channel) LZW TIFF rasterization."""
     resolved_dpi = _coerce_printer_dpi(resolution_dpi)
     # Escape literal '%' as '%%' because Ghostscript parses -sOutputFile as a printf format string
     gs_safe_output_tif = str(output_tiff_path).replace("%", "%%")
@@ -2456,7 +3056,7 @@ def build_ghostscript_rasterize_args(
         str(ghostscript_path),
         "-dBATCH",
         "-dNOPAUSE",
-        "-sDEVICE=tiff48nc",
+        "-sDEVICE=tiff24nc",
         "-sCompression=lzw",
         resolved_dpi.ghostscript_r_flag,
         "-dTextAlphaBits=1",
@@ -2555,7 +3155,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     cancel_event: threading.Event | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> tuple[Path, Path]:
-    """Run Ghostscript diagnosis (-dPDFINFO) and 48-bit LZW TIFF rasterization, logging both to ghostscript.log."""
+    """Run Ghostscript diagnosis (-dPDFINFO) and 24-bit (8-bit/channel) LZW TIFF rasterization, logging both to ghostscript.log."""
     if not ghostscript_path.is_file():
         raise FileNotFoundError(
             f"Selected Ghostscript executable does not exist on disk: {ghostscript_path}"
@@ -2589,7 +3189,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
             f"See '{resolved_log_path}' for full output.{detail}"
         )
 
-    # 2. Rasterization pass (-sDEVICE=tiff48nc -sCompression=lzw -r<dpi>)
+    # 2. Rasterization pass (-sDEVICE=tiff24nc -sCompression=lzw -r<dpi>)
     if on_stage is not None:
         on_stage("rasterize")
     raster_cmd = build_ghostscript_rasterize_args(
@@ -2612,7 +3212,7 @@ def diagnose_and_rasterize_pdf_with_ghostscript(
     _append_ghostscript_log_entry(
         resolved_log_path,
         stage_title=(
-            f"Rasterization (tiff48nc, {resolved_dpi.display_label}): "
+            f"Rasterization (tiff24nc, {resolved_dpi.display_label}): "
             f"{pdf_path.name} -> {resolved_tiff_path.name}"
         ),
         command=raster_cmd,
@@ -2642,18 +3242,31 @@ def format_batch_completion_summary(
     calendar_year: int,
     output_profile_desc: str,
     printer_dpi: PrinterDpi,
+    printer_name: str | None = None,
 ) -> str:
-    """Format the end-of-batch PDF/X-4 & Ghostscript rasterization summary block."""
+    """Format the end-of-batch PDF/X-4, Ghostscript rasterization, and GDI printing summary block."""
+    any_printed = any(res.print_result is not None for res in results)
+    verb = "Generated, verified, rasterized, and printed" if any_printed else "Generated, verified, and rasterized"
     lines = [
-        f"Generated, verified, and rasterized {len(results)} sheet(s) for {calendar_year} ({printer_dpi.display_label}):",
+        f"{verb} {len(results)} sheet(s) for {calendar_year} ({printer_dpi.display_label}):",
         f"OutputIntent: {output_profile_desc}",
-        "",
     ]
+    if printer_name:
+        lines.append(f"Printer: {printer_name}")
+    lines.append("")
+
     for res in results:
         tiff_part = f", {res.output_tiff_path.name}" if res.output_tiff_path is not None else ""
+        print_part = ""
+        if res.print_result is not None:
+            pr = res.print_result
+            print_part = (
+                f" [Print {pr.status}: job #{pr.job_id}, {pr.placement.orientation_label}, "
+                f"pos=({pr.placement.x_px}, {pr.placement.y_px}) px]"
+            )
         lines.append(
             f"• {res.slot_label} ({res.source_format} {res.bits_per_component}-bit, "
-            f"{res.source_icc_description}) → {res.output_pdf_path.name}{tiff_part}"
+            f"{res.source_icc_description}) → {res.output_pdf_path.name}{tiff_part}{print_part}"
         )
     out_dirs = sorted({str(r.output_pdf_path.parent) for r in results})
     lines.append("")
@@ -2669,6 +3282,7 @@ def append_batch_completion_summary_to_logs(
     calendar_year: int,
     output_profile_desc: str,
     printer_dpi: PrinterDpi,
+    printer_name: str | None = None,
 ) -> None:
     """Append the batch completion summary to ghostscript.log in each output directory."""
     if not results:
@@ -2679,11 +3293,12 @@ def append_batch_completion_summary_to_logs(
         calendar_year=calendar_year,
         output_profile_desc=output_profile_desc,
         printer_dpi=printer_dpi,
+        printer_name=printer_name,
     )
     timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
     entry = (
         f"{'=' * 80}\n"
-        f"[{timestamp}] PDF/X-4 & Rasterization Complete\n"
+        f"[{timestamp}] PDF/X-4, Rasterization & Printing Complete\n"
         f"{'-' * 80}\n"
         f"{summary_body}\n\n"
     )
@@ -3366,7 +3981,7 @@ class PhotoCalendarApp:
         )
         self.browse_ghostscript_btn.grid(row=0, column=1, sticky=tk.E)
 
-        # 4. Footer: Progress Bar, Status Label, & "Create PDF Files and Rasterize" Button
+        # 4. Footer: Progress Bar, Status Label, & "Create PDFs, Rasterize, and Print" Button
         footer = ttk.Frame(main, style="App.TFrame")
         footer.pack(fill=tk.X)
         footer.columnconfigure(0, weight=1)
@@ -3393,7 +4008,7 @@ class PhotoCalendarApp:
 
         self.create_pdfs_btn = ttk.Button(
             footer,
-            text="Create PDF Files and Rasterize",
+            text="Create PDFs, Rasterize, and Print",
             style="Primary.TButton",
             command=self.on_create_pdfs,
         )
@@ -3998,7 +4613,7 @@ class PhotoCalendarApp:
         self._set_controls_enabled(False)
         self.progressbar.configure(maximum=float(len(ordered_jobs)), value=0.0)
         self.status_var.set(
-            f"Querying printer resolution (DPI) from '{printer_name}'…"
+            f"Preflight: querying printer capabilities and page fit for '{printer_name}'…"
         )
 
         self._worker_thread = threading.Thread(
@@ -4047,15 +4662,29 @@ class PhotoCalendarApp:
             return batch_output_dirs[key]
 
         try:
-            printer_dpi, refreshed_printer_settings = query_printer_dpi_and_settings(
-                printer_name=printer_name,
-                saved_devmode_bytes=saved_devmode_bytes,
+            # Preflight: validate DEVMODE, query GDI page metrics, and verify page fit BEFORE creating temp/PDFs
+            page_metrics, validated_devmode_bytes, refreshed_printer_settings = (
+                query_printer_page_metrics_and_settings(
+                    printer_name=printer_name,
+                    saved_devmode_bytes=saved_devmode_bytes,
+                )
             )
+            printer_dpi = page_metrics.dpi
             self._worker_queue.put((
                 "printer_settings_queried",
                 printer_name,
                 refreshed_printer_settings,
             ))
+
+            expected_tiff_w_px = round(MEDIABOX_WIDTH_MM / 25.4 * printer_dpi.xdpi)
+            expected_tiff_h_px = round(MEDIABOX_HEIGHT_MM / 25.4 * printer_dpi.ydpi)
+            check_image_fits_printer_page(
+                page_metrics,
+                expected_tiff_w_px,
+                expected_tiff_h_px,
+                printer_name=printer_name,
+                context_label="Preflight check: Calendar sheet",
+            )
 
             for idx, (slot, image_path) in enumerate(jobs, start=1):
                 if self._cancel_event.is_set():
@@ -4087,13 +4716,13 @@ class PhotoCalendarApp:
                     if stage == "diagnosis":
                         self._worker_queue.put((
                             "progress",
-                            float(_idx - 1) + 0.20,
+                            float(_idx - 1) + 0.15,
                             f"Diagnosing PDF for {_slot_en} {calendar_year} ({_idx}/{total})…",
                         ))
                     elif stage == "rasterize":
                         self._worker_queue.put((
                             "progress",
-                            float(_idx - 1) + 0.35,
+                            float(_idx - 1) + 0.30,
                             (
                                 f"Rasterizing {_slot_en} {calendar_year} at "
                                 f"{printer_dpi.display_label} ({_idx}/{total})…"
@@ -4109,16 +4738,32 @@ class PhotoCalendarApp:
                     on_stage=_report_gs_stage,
                 )
 
+                self._worker_queue.put((
+                    "progress",
+                    float(idx - 1) + 0.70,
+                    f"Printing {slot_en} {calendar_year} to '{printer_name}' ({idx}/{total})…",
+                ))
+
+                print_res = print_tiff_to_windows_printer(
+                    printer_name=printer_name,
+                    devmode_bytes=validated_devmode_bytes,
+                    tiff_path=tiff_path,
+                    calendar_year=calendar_year,
+                    log_path=log_path,
+                    cancel_event=self._cancel_event,
+                )
+
                 completed_result = replace(
                     pdf_result,
                     output_tiff_path=tiff_path,
                     ghostscript_log_path=log_path,
+                    print_result=print_res,
                 )
                 completed.append(completed_result)
                 self._worker_queue.put((
                     "progress",
                     float(idx),
-                    f"Completed {slot_en} {calendar_year} ({idx}/{total}).",
+                    f"Printed {slot_en} {calendar_year} (job #{print_res.job_id}, {idx}/{total}).",
                 ))
 
             append_batch_completion_summary_to_logs(
@@ -4126,12 +4771,16 @@ class PhotoCalendarApp:
                 calendar_year=calendar_year,
                 output_profile_desc=output_icc.description,
                 printer_dpi=printer_dpi,
+                printer_name=printer_name,
             )
             self._worker_queue.put(("done", completed, output_icc.description, printer_dpi))
-        except GhostscriptCancelledError:
+        except (GhostscriptCancelledError, PrintCancelledError):
             self._worker_queue.put(("cancelled", completed))
+        except PrinterPageFitError as exc:
+            LOGGER.warning("Printer page-fit check failed: %s", exc)
+            self._worker_queue.put(("page_fit_error", str(exc), completed))
         except Exception as exc:
-            LOGGER.error("Batch PDF/X-4 generation and rasterization failed: %s", exc)
+            LOGGER.error("Batch PDF/X-4 generation, rasterization, and printing failed: %s", exc)
             self._worker_queue.put(("error", str(exc), completed))
 
     def _poll_worker_queue(self) -> None:
@@ -4161,7 +4810,7 @@ class PhotoCalendarApp:
                 self._finish_generation_state()
                 self.progressbar.configure(value=float(len(results)))
                 self.status_var.set(
-                    f"Completed {len(results)} PDF/X-4 & TIFF ({printer_dpi.display_label}) sheet(s) — "
+                    f"Completed & printed {len(results)} sheet(s) ({printer_dpi.display_label}) — "
                     f"summary written to {GHOSTSCRIPT_LOG_FILENAME}."
                 )
                 finished = True
@@ -4172,18 +4821,35 @@ class PhotoCalendarApp:
                 self.status_var.set(f"Cancelled after {len(partial)} sheet(s).")
                 finished = True
 
-            elif kind == "error":
-                err_text = str(msg[1])
+            elif kind == "page_fit_error":
+                fit_err_text = str(msg[1])
                 partial_results: list[GeneratedSheetResult] = msg[2]  # type: ignore[assignment]
                 self._finish_generation_state()
-                self.status_var.set("PDF creation / rasterization aborted due to an error.")
+                self.status_var.set("Aborted — sheet does not fit the selected printer page size.")
+                prefix = (
+                    f"Completed and printed {len(partial_results)} sheet(s) before abort.\n\n"
+                    if partial_results
+                    else ""
+                )
+                messagebox.showwarning(
+                    "Page Size Does Not Fit",
+                    f"{prefix}{fit_err_text}",
+                    parent=self.root,
+                )
+                finished = True
+
+            elif kind == "error":
+                err_text = str(msg[1])
+                partial_results = msg[2]  # type: ignore[assignment]
+                self._finish_generation_state()
+                self.status_var.set("PDF creation / rasterization / printing aborted due to an error.")
                 prefix = (
                     f"Completed {len(partial_results)} sheet(s) before error.\n\n"
                     if partial_results
                     else ""
                 )
                 messagebox.showerror(
-                    "PDF/X-4 & Rasterization Error",
+                    "PDF/X-4, Rasterization & Printing Error",
                     f"{prefix}{err_text}",
                     parent=self.root,
                 )
@@ -4202,7 +4868,7 @@ class PhotoCalendarApp:
         if self._is_generating:
             confirm = messagebox.askyesno(
                 "Operation in Progress",
-                "PDF generation / Ghostscript rasterization is still running.\n\n"
+                "PDF generation / Ghostscript rasterization / printing is still running.\n\n"
                 "Stop and close Photo Calendar?",
                 parent=self.root,
             )
