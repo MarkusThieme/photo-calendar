@@ -107,11 +107,15 @@ PAGE_BLEED_ADDITION_MM = 1.0
 
 @dataclass(frozen=True)
 class CalendarLayoutSpec:
-    """Nominal calendar layout dimensions in mm; actual PDF page adds PAGE_BLEED_ADDITION_MM."""
+    """Nominal calendar layout dimensions and bottom-bar typography parameters (in mm)."""
 
     name: str
     nominal_width_mm: float
     nominal_height_mm: float
+    rectangle_height_mm: float
+    text_target_height_mm: float
+    month_to_days_gap_mm: float
+    inter_day_gap_mm: float
 
     @property
     def page_width_mm(self) -> float:
@@ -128,6 +132,19 @@ CALENDAR_LAYOUTS: dict[str, CalendarLayoutSpec] = {
         name="Landscape 420 mm x 280 mm",
         nominal_width_mm=420.0,
         nominal_height_mm=280.0,
+        rectangle_height_mm=19.0,
+        text_target_height_mm=4.0,
+        month_to_days_gap_mm=12.0,
+        inter_day_gap_mm=5.0,
+    ),
+    "Landscape 600 mm x 400 mm": CalendarLayoutSpec(
+        name="Landscape 600 mm x 400 mm",
+        nominal_width_mm=600.0,
+        nominal_height_mm=400.0,
+        rectangle_height_mm=27.0,
+        text_target_height_mm=5.8,
+        month_to_days_gap_mm=17.4,
+        inter_day_gap_mm=7.3,
     ),
 }
 LAYOUT_OPTIONS: tuple[str, ...] = tuple(CALENDAR_LAYOUTS.keys())
@@ -178,13 +195,9 @@ REQUIRE_ALL_13_SLOTS = False  # [ADJUST IF NEEDED] False requires >= 1 loaded sl
 # TrimBox inset relative to MediaBox (in mm; actual MediaBox comes from selected Layout + 1.0 mm)
 TRIM_INSET_MM = 0.0  # [ADJUST IF NEEDED] 0.0 copies MediaBox to TrimBox; set 0.5 for nominal TrimBox
 
-# Bottom Overlay Bar & Exact-Millimeter Typography (in mm — NO space characters, NO auto-shrinking)
-RECTANGLE_HEIGHT_MM = 19.0
+# Bottom Overlay Bar & Exact-Millimeter Typography (per-layout dimensions live in CALENDAR_LAYOUTS)
 HORIZONTAL_MARGIN_MM = 10.0     # Minimum left and right safe margin inside the bottom overlay bar
-TEXT_TARGET_HEIGHT_MM = 4.0     # [ADJUST IF NEEDED] Visible uppercase/digit height in mm (or nominal em size if "em_size")
 TEXT_HEIGHT_MODE = "cap_height" # "cap_height" (physical capital/digit height) or "em_size" (nominal font size)
-MONTH_TO_DAYS_GAP_MM = 12.0     # Exact horizontal gap in mm between month name and day "1"
-INTER_DAY_GAP_MM = 5          # Exact horizontal gap in mm between consecutive day numbers
 
 # Colors defined as 8-bit sRGB tuples (0..255) -> divide by 255.0 for /ICCBased sRGB floats (do NOT gamma-linearize)
 RECTANGLE_SRGB = (220, 220, 220)  # [ADJUST IF NEEDED] Light grey
@@ -1965,17 +1978,26 @@ def validate_environment_and_profiles(
             f"TRIM_INSET_MM={TRIM_INSET_MM} mm is invalid for MediaBox "
             f"{page_w_mm} x {page_h_mm} mm."
         )
-    if RECTANGLE_HEIGHT_MM <= 0 or RECTANGLE_HEIGHT_MM > page_h_mm:
+    if resolved_layout.rectangle_height_mm <= 0 or resolved_layout.rectangle_height_mm > page_h_mm:
         raise ValueError(
-            f"RECTANGLE_HEIGHT_MM={RECTANGLE_HEIGHT_MM} mm must be within (0, {page_h_mm}]."
+            f"rectangle_height_mm={resolved_layout.rectangle_height_mm} mm must be within "
+            f"(0, {page_h_mm}]."
         )
     if HORIZONTAL_MARGIN_MM < 0 or (2.0 * HORIZONTAL_MARGIN_MM) >= page_w_mm:
         raise ValueError(
             f"HORIZONTAL_MARGIN_MM={HORIZONTAL_MARGIN_MM} mm leaves no usable width inside "
             f"page_width_mm={page_w_mm} mm."
         )
-    if TEXT_TARGET_HEIGHT_MM <= 0:
-        raise ValueError(f"TEXT_TARGET_HEIGHT_MM must be positive; got {TEXT_TARGET_HEIGHT_MM}.")
+    if resolved_layout.text_target_height_mm <= 0:
+        raise ValueError(
+            f"text_target_height_mm must be positive; got {resolved_layout.text_target_height_mm}."
+        )
+    if resolved_layout.month_to_days_gap_mm < 0 or resolved_layout.inter_day_gap_mm < 0:
+        raise ValueError(
+            f"Layout horizontal gaps must be non-negative; got "
+            f"month_to_days_gap_mm={resolved_layout.month_to_days_gap_mm}, "
+            f"inter_day_gap_mm={resolved_layout.inter_day_gap_mm}."
+        )
     if TEXT_HEIGHT_MODE not in {"cap_height", "em_size"}:
         raise ValueError(
             f"TEXT_HEIGHT_MODE must be 'cap_height' or 'em_size'; got {TEXT_HEIGHT_MODE!r}."
@@ -2006,8 +2028,15 @@ def validate_environment_and_profiles(
 # Font Registration, Month (01..12) & Cover (13) Layout, & Width Validation
 # ==============================================================================
 
-def register_font_and_compute_sizing() -> FontSizing:
+def register_font_and_compute_sizing(
+    text_target_height_mm: float | None = None,
+) -> FontSizing:
     """Register FONT_PATH as a subsetted ReportLab TTFont and resolve point sizing."""
+    resolved_target_mm = (
+        resolve_calendar_layout(DEFAULT_LAYOUT_NAME).text_target_height_mm
+        if text_target_height_mm is None
+        else text_target_height_mm
+    )
     if FONT_INTERNAL_NAME not in pdfmetrics.getRegisteredFontNames():
         tt_font = TTFont(FONT_INTERNAL_NAME, str(FONT_PATH))
         pdfmetrics.registerFont(tt_font)
@@ -2030,7 +2059,7 @@ def register_font_and_compute_sizing() -> FontSizing:
         )
         cap_height_per_1000 = float(raw_ascent)
 
-    target_pt = TEXT_TARGET_HEIGHT_MM * PT_PER_MM
+    target_pt = resolved_target_mm * PT_PER_MM
     if TEXT_HEIGHT_MODE == "cap_height":
         font_size_pt = target_pt * (1000.0 / cap_height_per_1000)
         cap_height_pt = target_pt
@@ -2054,13 +2083,19 @@ def build_month_layout(
     font_name: str = FONT_INTERNAL_NAME,
     font_size_pt: float | None = None,
     location: str = DEFAULT_CALENDAR_LOCATION,
+    layout_spec: CalendarLayoutSpec | None = None,
 ) -> SheetLayout:
     """Construct an ordered list of exact-coordinate tokens for months 1..12 without space chars."""
     if not (1 <= month <= 12):
         raise ValueError(f"Month must be in 1..12; got {month!r}.")
 
+    resolved_layout = (
+        resolve_calendar_layout(DEFAULT_LAYOUT_NAME) if layout_spec is None else layout_spec
+    )
     resolved_font_size_pt = (
-        register_font_and_compute_sizing().font_size_pt if font_size_pt is None else font_size_pt
+        register_font_and_compute_sizing(resolved_layout.text_target_height_mm).font_size_pt
+        if font_size_pt is None
+        else font_size_pt
     )
 
     month_name = MONTH_NAMES[location][month - 1]
@@ -2068,8 +2103,8 @@ def build_month_layout(
         raise ValueError(f"Month token {month_name!r} must not contain ASCII space characters.")
 
     days_in_month = calendar.monthrange(year, month)[1]
-    month_gap_pt = MONTH_TO_DAYS_GAP_MM * PT_PER_MM
-    inter_day_gap_pt = INTER_DAY_GAP_MM * PT_PER_MM
+    month_gap_pt = resolved_layout.month_to_days_gap_mm * PT_PER_MM
+    inter_day_gap_pt = resolved_layout.inter_day_gap_mm * PT_PER_MM
 
     tokens: list[LayoutToken] = []
     month_width_pt = float(pdfmetrics.stringWidth(month_name, font_name, resolved_font_size_pt))
@@ -2112,10 +2147,16 @@ def build_cover_layout(
     *,
     font_name: str = FONT_INTERNAL_NAME,
     font_size_pt: float | None = None,
+    layout_spec: CalendarLayoutSpec | None = None,
 ) -> SheetLayout:
     """Construct the Cover Sheet (slot 13) layout containing only the centered 4-digit year."""
+    resolved_layout = (
+        resolve_calendar_layout(DEFAULT_LAYOUT_NAME) if layout_spec is None else layout_spec
+    )
     resolved_font_size_pt = (
-        register_font_and_compute_sizing().font_size_pt if font_size_pt is None else font_size_pt
+        register_font_and_compute_sizing(resolved_layout.text_target_height_mm).font_size_pt
+        if font_size_pt is None
+        else font_size_pt
     )
     year_text = str(year)
     if " " in year_text:
@@ -2144,13 +2185,18 @@ def build_and_validate_sheet_layout(
     location: str,
     font_sizing: FontSizing,
     usable_width_pt: float,
+    layout_spec: CalendarLayoutSpec | None = None,
 ) -> SheetLayout:
     """Build layout for slot 1..13 and enforce strict width validation (no auto-shrinking)."""
+    resolved_layout = (
+        resolve_calendar_layout(DEFAULT_LAYOUT_NAME) if layout_spec is None else layout_spec
+    )
     if slot == 13:
         layout = build_cover_layout(
             year,
             font_name=font_sizing.font_name,
             font_size_pt=font_sizing.font_size_pt,
+            layout_spec=resolved_layout,
         )
     elif 1 <= slot <= 12:
         layout = build_month_layout(
@@ -2159,6 +2205,7 @@ def build_and_validate_sheet_layout(
             font_name=font_sizing.font_name,
             font_size_pt=font_sizing.font_size_pt,
             location=location,
+            layout_spec=resolved_layout,
         )
     else:
         raise ValueError(f"Slot must be in 1..13; got {slot!r}.")
@@ -2167,13 +2214,13 @@ def build_and_validate_sheet_layout(
         usable_width_mm = usable_width_pt * MM_PER_PT
         overflow_mm = (layout.total_width_pt - usable_width_pt) * MM_PER_PT
         raise ValueError(
-            f"Calendar line overflow for {layout.display_label} ({year}): "
-            f"measured row width is {layout.total_width_mm:.2f} mm, exceeding "
-            f"usable_width_mm limit of {usable_width_mm:.2f} mm by {overflow_mm:.2f} mm "
+            f"Calendar line overflow for {layout.display_label} ({year}) in layout "
+            f"{resolved_layout.name!r}: measured row width is {layout.total_width_mm:.2f} mm, "
+            f"exceeding usable_width_mm limit of {usable_width_mm:.2f} mm by {overflow_mm:.2f} mm "
             f"(auto-shrinking is disabled). Adjust one or more of: "
-            f"TEXT_TARGET_HEIGHT_MM ({TEXT_TARGET_HEIGHT_MM}), "
-            f"MONTH_TO_DAYS_GAP_MM ({MONTH_TO_DAYS_GAP_MM}), "
-            f"INTER_DAY_GAP_MM ({INTER_DAY_GAP_MM}), or "
+            f"text_target_height_mm ({resolved_layout.text_target_height_mm}), "
+            f"month_to_days_gap_mm ({resolved_layout.month_to_days_gap_mm}), "
+            f"inter_day_gap_mm ({resolved_layout.inter_day_gap_mm}), or "
             f"HORIZONTAL_MARGIN_MM ({HORIZONTAL_MARGIN_MM})."
         )
 
@@ -2986,16 +3033,20 @@ def generate_calendar_sheet_pdf(
     layout_spec: CalendarLayoutSpec | None = None,
 ) -> GeneratedSheetResult:
     """Generate and self-audit a single PDF/X-4 calendar sheet (slot 1..12 or cover 13)."""
-    resolved_sizing = register_font_and_compute_sizing() if font_sizing is None else font_sizing
-    resolved_image_intent = resolve_image_rendering_intent(image_rendering_intent)
     resolved_layout = (
         resolve_calendar_layout(DEFAULT_LAYOUT_NAME) if layout_spec is None else layout_spec
     )
+    resolved_sizing = (
+        register_font_and_compute_sizing(resolved_layout.text_target_height_mm)
+        if font_sizing is None
+        else font_sizing
+    )
+    resolved_image_intent = resolve_image_rendering_intent(image_rendering_intent)
 
     page_w_pt = resolved_layout.page_width_mm * PT_PER_MM
     page_h_pt = resolved_layout.page_height_mm * PT_PER_MM
     trim_inset_pt = TRIM_INSET_MM * PT_PER_MM
-    rect_h_pt = RECTANGLE_HEIGHT_MM * PT_PER_MM
+    rect_h_pt = resolved_layout.rectangle_height_mm * PT_PER_MM
     usable_width_pt = page_w_pt - 2.0 * (HORIZONTAL_MARGIN_MM * PT_PER_MM)
 
     layout = build_and_validate_sheet_layout(
@@ -3004,6 +3055,7 @@ def generate_calendar_sheet_pdf(
         location=location,
         font_sizing=resolved_sizing,
         usable_width_pt=usable_width_pt,
+        layout_spec=resolved_layout,
     )
 
     validated_image = load_and_validate_image(source_image_path)
@@ -4708,7 +4760,7 @@ class PhotoCalendarApp:
                 calendar_year=self.calendar_year,
                 layout_spec=layout_spec,
             )
-            font_sizing = register_font_and_compute_sizing()
+            font_sizing = register_font_and_compute_sizing(layout_spec.text_target_height_mm)
         except Exception as exc:
             messagebox.showerror(
                 "Configuration Preflight Error",
