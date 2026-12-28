@@ -40,6 +40,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import re
@@ -74,7 +75,16 @@ except ImportError:  # pragma: no cover - defensive fallback if pywin32 unavaila
 
 APP_TITLE = "Photo Calendar"
 APP_USER_MODEL_ID = "PhotoCalendar.DesktopApp.Phase2"
-CONFIG_FILE_PATH = Path(__file__).resolve().parent / "config.json"
+
+
+def _default_config_file_path() -> Path:
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "PhotoCalendar" / "config.json"
+    return Path.home() / "AppData" / "Roaming" / "PhotoCalendar" / "config.json"
+
+
+CONFIG_FILE_PATH = _default_config_file_path()
 
 # Placeholder texts shown when no value has been chosen yet
 PLACEHOLDER_PRINTER = "Please select printer"
@@ -479,7 +489,7 @@ class PrinterDriverSettings:
 
 @dataclass(frozen=True)
 class AppConfig:
-    """Persisted user GUI configuration stored in config.json next to calendar_page.py."""
+    """Persisted user GUI configuration stored in %APPDATA%\\PhotoCalendar\\config.json."""
 
     country_region: str = DEFAULT_CALENDAR_LOCATION
     layout: str = DEFAULT_LAYOUT_NAME
